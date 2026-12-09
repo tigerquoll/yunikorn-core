@@ -133,6 +133,9 @@ func (c *UserGroupCache) run() {
 }
 
 // cleanUpCache clears expired entries from the cache.
+// The lock and the entries are the ones of the cache this is called on, not of the shared
+// instance: the cleaner routine runs past the point where Stop clears that instance, and a cache
+// that is not the shared one would be updated without holding its own lock.
 func (c *UserGroupCache) cleanUpCache() {
 	oldest := time.Now().Unix() - poscache
 	oldestFailed := time.Now().Unix() - negcache
@@ -149,6 +152,7 @@ func (c *UserGroupCache) cleanUpCache() {
 }
 
 // resetCache clears the cached content, test use only
+// Locks the cache this is called on, see cleanUpCache.
 func (c *UserGroupCache) resetCache() {
 	log.Log(log.Security).Debug("UserGroupCache reset")
 	c.lock.Lock()
