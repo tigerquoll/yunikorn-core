@@ -68,6 +68,7 @@ type Queue struct {
 	// link back to the parent in the scheduler, set on creation and never changed:
 	// read without the lock on purpose, see the parent first idiom in the queue locking rules
 	// +checklocksunguarded
+	// +lockhierarchyedge
 	parent               *Queue
 	pending              *resources.Resource       // pending resource for the apps in the queue
 	allocatedResource    *resources.Resource       // allocated resource for the apps in the queue
@@ -1367,7 +1368,7 @@ func (sq *Queue) RemoveQueue() bool {
 	sq.removeMetrics()
 	// root has no parent: it is removed when the partition is removed
 	if sq.parent != nil {
-		sq.parent.removeChildQueue(sq.Name)
+		sq.parent.removeChildQueue(sq.Name) // +lockorderignore child held while the parent is locked; the only non-test caller, cleanQueues, holds the partition lock
 	}
 	sq.queueEvents.SendRemoveQueueEvent(sq.QueuePath, sq.isManaged)
 	return true

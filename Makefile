@@ -112,14 +112,14 @@ GOLANGCI_LINT_ARCHIVE=$(GOLANGCI_LINT_ARCHIVEBASE).tar.gz
 # The version is pinned in the go.mod of the tools module: bump it with "go get" in that directory
 # followed by "go mod tidy".
 VETLOCK_MOD_DIR=scripts/vetlock
-VETLOCK_VERSION=$(shell "$(GO)" list -C "$(VETLOCK_MOD_DIR)" -m -f '{{ .Version }}' github.com/tigerquoll/vet-lock)
+VETLOCK_VERSION=$(shell "$(GO)" list -C "$(VETLOCK_MOD_DIR)" -m -f '{{ .Version }}' github.com/tigerquoll/checklocks)
 # The path is keyed on the go version as well as the tool version: the export data of a vet tool
 # must match the toolchain that runs "go vet", so a go upgrade must rebuild the tool.
 VETLOCK_PATH=${TOOLS_DIR}/vetlock-$(VETLOCK_VERSION)-$(shell "$(GO)" env GOVERSION)
-VETLOCK_BIN=$(VETLOCK_PATH)/vet-lock
+VETLOCK_BIN=$(VETLOCK_PATH)/checklocks
 # The go version the tools module needs against the version that is running, both without the
 # "go" prefix. Read from the go directive of the tools module, which is the newer of what that
-# module asks for and what vet-lock itself asks for, so a tool update cannot make these drift.
+# module asks for and what checklocks itself asks for, so a tool update cannot make these drift.
 VETLOCK_GO_REQUIRED=$(shell "$(GO)" list -C "$(VETLOCK_MOD_DIR)" -m -f '{{ .GoVersion }}')
 VETLOCK_GO_CURRENT=$(patsubst go%,%,$(shell "$(GO)" env GOVERSION))
 # Fixture holding a known lock violation, see the vetlock target.
@@ -158,9 +158,9 @@ $(GOLANGCI_LINT_BIN):
 # must not end up in the go.mod of the scheduler. Building from a module instead of using
 # "go install pkg@version" pins the whole dependency tree via its go.sum.
 $(VETLOCK_BIN): | vetlock-toolchain
-	@echo "installing vet-lock $(VETLOCK_VERSION)"
+	@echo "installing checklocks $(VETLOCK_VERSION)"
 	@mkdir -p "$(VETLOCK_PATH)"
-	@"$(GO)" build -C "$(VETLOCK_MOD_DIR)" -o "$(BASE_DIR)$(VETLOCK_BIN)" github.com/tigerquoll/vet-lock/cmd/vet-lock
+	@"$(GO)" build -C "$(VETLOCK_MOD_DIR)" -o "$(BASE_DIR)$(VETLOCK_BIN)" github.com/tigerquoll/checklocks/cmd/checklocks
 
 # Refuse to build or run the analyser with a go that is older than the tools module needs.
 # A vet tool must be built with the toolchain that runs "go vet" or the export data does not
@@ -171,7 +171,7 @@ $(VETLOCK_BIN): | vetlock-toolchain
 vetlock-toolchain:
 	@if [ "$(VETLOCK_GO_CURRENT)" != "$(VETLOCK_GO_REQUIRED)" ] && \
 		[ "$$(printf '%s\n%s\n' "$(VETLOCK_GO_CURRENT)" "$(VETLOCK_GO_REQUIRED)" | sort -V | head -1)" = "$(VETLOCK_GO_CURRENT)" ]; then \
-		echo "vet-lock needs go $(VETLOCK_GO_REQUIRED) or later, found go $(VETLOCK_GO_CURRENT)"; \
+		echo "checklocks needs go $(VETLOCK_GO_REQUIRED) or later, found go $(VETLOCK_GO_CURRENT)"; \
 		echo "  the analyser must be built with the same toolchain that runs \"go vet\": upgrade go"; \
 		exit 1; \
 	fi
@@ -194,19 +194,20 @@ VETLOCK_PACKAGES := $(REPO)/...
 # The vet tool runs several analyses and every one of them is named on the command line. Naming
 # them is not the same as taking the default: an analysis added by a later version of the tool
 # then has to be adopted deliberately instead of appearing as a wall of findings on an unrelated
-# change. Each analysis has its flags under its own name. "lockorder" is deliberately not named
-# here: the order in which this code base nests its lock classes is a separate piece of work. The
-# "+lockclass" annotations it shares are still carried, because "lockblocking" reports a wait made
-# while a CLASSED lock is held and a type without a class leaves it silent.
-VETLOCK_ANALYZERS := -checklocks -lockstringer -lockblocking
-VETLOCK_FLAGS := $(VETLOCK_ANALYZERS) -checklocks.inferred=false
+# change. Each analysis has its flags under its own name. "lockorder" checks that two locks of one
+# class do not nest and that a hierarchical class is locked parent first: each nesting this code
+# base has is marked where it occurs, or on its class in pkg/locking when the rule is withheld for
+# that class. The "+lockclass" annotations name the classes "lockorder" checks, and "lockblocking"
+# reports a wait made while a CLASSED lock is held and a type without a class leaves it silent.
+VETLOCK_ANALYZERS := -checklocks -lockstringer -lockblocking -lockorder
+VETLOCK_FLAGS := $(VETLOCK_ANALYZERS) -checklocks.inferred=false -lockorder.hierarchy=true
 # The file lists of all packages are collected in a single "go list" run and a failure to list
 # aborts the target: a package that cannot be loaded must not be silently skipped. Every package
 # is then analysed, a failure only remembered, so that one bad package does not hide the findings
 # of the ones behind it. The loop keeps the accumulated status inside the pipeline subshell it
 # runs in and exits with it, the status of a pipeline is the status of its last command.
 vetlock: $(VETLOCK_BIN)
-	@echo "running vet-lock"
+	@echo "running checklocks"
 	@filelists=$$("$(GO)" list -f '{{if .GoFiles}}{{$$dir := .Dir}}{{range .GoFiles}}{{$$dir}}/{{.}} {{end}}{{end}}' $(VETLOCK_PACKAGES)) || exit 1; \
 	printf '%s\n' "$$filelists" | { \
 		status=0; \

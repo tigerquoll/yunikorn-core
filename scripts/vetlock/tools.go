@@ -24,5 +24,5 @@
 package tools
 
 import (
-	_ "github.com/tigerquoll/vet-lock/cmd/vet-lock"
+	_ "github.com/tigerquoll/checklocks/cmd/checklocks"
 )

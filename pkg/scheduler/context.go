@@ -196,7 +196,7 @@ func (cc *ClusterContext) processRMRegistrationEventResult(event *rmevent.RMRegi
 	if err != nil {
 		return &rmevent.Result{Succeeded: false, Reason: err.Error()}
 	}
-	err = cc.updateSchedulerConfig(conf, rmID)
+	err = cc.updateSchedulerConfig(conf, rmID) // +lockorderignore cannot re-enter here: registration adds every partition it then walks
 	if err != nil {
 		return &rmevent.Result{Succeeded: false, Reason: err.Error()}
 	}
@@ -258,7 +258,7 @@ func (cc *ClusterContext) processRMConfigUpdateEventResult(event *rmevent.RMConf
 	}
 	// update scheduler configuration
 	// YUNIKORN-3410: config update reaches partitionManager.Stop → removePartition → cc.Lock re-entry
-	err = cc.updateSchedulerConfig(conf, rmID)
+	err = cc.updateSchedulerConfig(conf, rmID) // +lockorderignore YUNIKORN-3410: re-enters the cluster context lock
 	if err != nil {
 		return &rmevent.Result{Succeeded: false, Reason: err.Error()}
 	}
@@ -339,7 +339,7 @@ func (cc *ClusterContext) removePartitionsByRMIDResult(event *rmevent.RMPartitio
 	for k, partition := range cc.partitions {
 		if partition.RmID == event.RmID {
 			// YUNIKORN-3410: same re-entry, see above
-			partition.partitionManager.Stop()
+			partition.partitionManager.Stop() // +lockorderignore YUNIKORN-3410: re-enters the cluster context lock
 			partitionToRemove[k] = true
 		}
 	}
@@ -368,7 +368,7 @@ func (cc *ClusterContext) UpdateRMSchedulerConfig(rmID string, config []byte) er
 		return err
 	}
 	// YUNIKORN-3410: same re-entry, see above
-	err = cc.updateSchedulerConfig(conf, rmID)
+	err = cc.updateSchedulerConfig(conf, rmID) // +lockorderignore YUNIKORN-3410: re-enters the cluster context lock
 	if err != nil {
 		return err
 	}
@@ -422,7 +422,7 @@ func (cc *ClusterContext) updateSchedulerConfig(conf *configs.SchedulerConfig, r
 	for _, part := range cc.partitions {
 		if !visited[part.Name] {
 			// YUNIKORN-3410: Stop reaches removePartition, which takes the cluster context lock the caller holds
-			part.partitionManager.Stop()
+			part.partitionManager.Stop() // +lockorderignore YUNIKORN-3410: re-enters the cluster context lock
 			log.Log(log.SchedContext).Info("marked partition for removal",
 				zap.String("partitionName", part.Name))
 		}

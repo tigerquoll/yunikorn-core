@@ -19,17 +19,15 @@
 
 module github.com/apache/yunikorn-core/scripts/vetlock
 
-go 1.25.0
+go 1.26.0
 
-// The analyser is taken from a standalone module rather than from gvisor: it is the gvisor
-// checklocks analyser with the fixes that are still pending upstream, without which the
-// annotations in this repository either panic the tool or are silently dropped, plus the
-// additional analyses this repository runs. The module is a temporary home until a permanent one
-// is sorted out.
-require github.com/tigerquoll/vet-lock v0.9.0
+// The analyser is taken from a standalone module, github.com/tigerquoll/checklocks, which carries
+// the checklocks analyser and the additional analyses this repository runs. The module is a
+// temporary home until a permanent one is sorted out.
+require github.com/tigerquoll/checklocks v0.7.0
 
 require (
-	golang.org/x/mod v0.34.0 // indirect
-	golang.org/x/sync v0.20.0 // indirect
-	golang.org/x/tools v0.43.0 // indirect
+	golang.org/x/mod v0.42.0 // indirect
+	golang.org/x/sync v0.24.0 // indirect
+	golang.org/x/tools v0.52.0 // indirect
 )
