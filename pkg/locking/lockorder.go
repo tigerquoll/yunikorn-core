@@ -25,4 +25,12 @@
 // is not enforced for this class yet.
 //
 // +lockorderwithheld:Application
+//
+// The partition lock is taken before the lock of any application or queue: code that holds an
+// application or queue lock never waits for the partition lock on the same goroutine. Calls made
+// through a function value, such as the callbacks and node lookups the partition hands to
+// applications and queues, are not checked by this order.
+//
+// +lockorder:PartitionContext < Application
+// +lockorder:PartitionContext < Queue
 package locking
