@@ -24,7 +24,7 @@ go 1.26.0
 // The analyser is taken from a standalone module, github.com/tigerquoll/checklocks, which carries
 // the checklocks analyser and the additional analyses this repository runs. The module is a
 // temporary home until a permanent one is sorted out.
-require github.com/tigerquoll/checklocks v0.7.1
+require github.com/tigerquoll/checklocks v0.8.0
 
 require (
 	golang.org/x/mod v0.42.0 // indirect

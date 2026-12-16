@@ -280,3 +280,25 @@ func (i *canaryInner) orderInverted(o *canaryOuter) {
 	o.mu.Lock()
 	o.mu.Unlock()
 }
+
+// callWhileHeld calls a function value while its own lock is held, which is the helper the
+// function value fixture below passes a callback to.
+func (i *canaryInner) callWhileHeld(cb func()) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	cb()
+}
+
+// lockOuter takes and releases the outer lock, so passing it as a function value acquires that
+// lock wherever the receiver of the value is called.
+func (o *canaryOuter) lockOuter() {
+	o.mu.Lock()
+	o.mu.Unlock()
+}
+
+// orderThroughValue is the function value violation: the outer lock is acquired by a bound
+// method that callWhileHeld calls while the inner lock is held, against the declared order.
+// Only the function value rule reports it, and the make target requires its message.
+func orderThroughValue(i *canaryInner, o *canaryOuter) {
+	i.callWhileHeld(o.lockOuter)
+}
