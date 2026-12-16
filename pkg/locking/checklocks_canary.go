@@ -18,6 +18,9 @@
  limitations under the License.
 */
 
+// The canary declares its own lock order, which exists only while this file is vetted.
+//
+// +lockorder:CanaryOuter < CanaryInner
 package locking
 
 import "strconv"
@@ -258,4 +261,22 @@ func (o *canaryOuter) blockingReceive(reply chan int) int {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return <-reply
+}
+
+// canaryInner comes after canaryOuter in the order declared above, and the lockorder analysis
+// checks the fixture below against that order.
+//
+// +lockclass:CanaryInner
+type canaryInner struct {
+	mu RWMutex
+}
+
+// orderInverted is the lockorder violation: the outer lock is acquired while the inner one is
+// held, against the declared order. The analysis must report it and the make target requires
+// its message.
+func (i *canaryInner) orderInverted(o *canaryOuter) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	o.mu.Lock()
+	o.mu.Unlock()
 }

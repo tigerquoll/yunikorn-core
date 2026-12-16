@@ -128,8 +128,9 @@ VETLOCK_CANARY=pkg/locking/checklocks_canary.go
 # The last two are the derived facts: an exclusion the canary does not state, and a field guard
 # the canary states on the type rather than on the field. Both are required by name because the
 # other messages here would keep the canary green if either derivation were lost, and hundreds of
-# annotations were deleted from this repository on the strength of them.
-VETLOCK_CANARY_MESSAGES := "invalid field access" "must not hold" "already locked" "to call callbackSelfLocking" "guarded read races" "a wait under a lock" "to call derivedSelfLocking" "when accessing structGuardedValue"
+# annotations were deleted from this repository on the strength of them. The declared-order
+# message is required by name as no other message comes from the declared lock order.
+VETLOCK_CANARY_MESSAGES := "invalid field access" "must not hold" "already locked" "to call callbackSelfLocking" "guarded read races" "a wait under a lock" "to call derivedSelfLocking" "when accessing structGuardedValue" "declared order has CanaryOuter before CanaryInner"
 
 all:
 	$(MAKE) -C $(dir $(BASE_DIR)) build
