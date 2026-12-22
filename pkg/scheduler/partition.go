@@ -46,29 +46,39 @@ import (
 	"github.com/apache/yunikorn-scheduler-interface/lib/go/si"
 )
 
+// +lockclass:PartitionContext
+// +checklocksguardedby:RWMutex
 type PartitionContext struct {
+	// +checklocksunguarded
 	RmID string // the RM the partition belongs to
+	// +checklocksunguarded
 	Name string // name of the partition
 
-	// Private fields need protection
-	root                   *objects.Queue                  // start of the queue hierarchy
-	applications           map[string]*objects.Application // applications assigned to this partition
-	completedApplications  map[string]*objects.Application // completed applications from this partition
-	rejectedApplications   map[string]*objects.Application // rejected applications from this partition
-	nodes                  objects.NodeCollection          // nodes assigned to this partition
-	placementManager       *placement.AppPlacementManager  // placement manager for this partition
-	partitionManager       *partitionManager               // manager for this partition
-	stateMachine           *fsm.FSM                        // the state of the partition for scheduling
-	stateTime              time.Time                       // last time the state was updated (needed for cleanup)
-	userGroupCache         *security.UserGroupCache        // user cache per partition
-	totalPartitionResource *resources.Resource             // Total node resources
-	allocations            int                             // Number of allocations on the partition
-	reservations           int                             // number of reservations
-	placeholderAllocations int                             // number of placeholder allocations
-	preemptionEnabled      bool                            // whether preemption is enabled or not
-	quotaPreemptionEnabled bool                            // whether quota preemption is enabled or not
-	foreignAllocs          map[string]*objects.Allocation  // foreign (non-Yunikorn) allocations
-	appQueueMapping        *objects.AppQueueMapping        // appID mapping to queues
+	// +checklocksunguarded
+	root                  *objects.Queue                  // start of the queue hierarchy
+	applications          map[string]*objects.Application // applications assigned to this partition
+	completedApplications map[string]*objects.Application // completed applications from this partition
+	rejectedApplications  map[string]*objects.Application // rejected applications from this partition
+	// +checklocksunguarded
+	nodes objects.NodeCollection // nodes assigned to this partition
+	// +checklocksunguarded
+	placementManager *placement.AppPlacementManager // placement manager for this partition
+	// +checklocksunguarded
+	partitionManager *partitionManager // manager for this partition
+	// +checklocksunguarded
+	stateMachine *fsm.FSM  // the state of the partition for scheduling
+	stateTime    time.Time // last time the state was updated (needed for cleanup)
+	// +checklocksunguarded
+	userGroupCache         *security.UserGroupCache       // user cache per partition
+	totalPartitionResource *resources.Resource            // Total node resources
+	allocations            int                            // Number of allocations on the partition
+	reservations           int                            // number of reservations
+	placeholderAllocations int                            // number of placeholder allocations
+	preemptionEnabled      bool                           // whether preemption is enabled or not
+	quotaPreemptionEnabled bool                           // whether quota preemption is enabled or not
+	foreignAllocs          map[string]*objects.Allocation // foreign (non-Yunikorn) allocations
+	// +checklocksunguarded
+	appQueueMapping *objects.AppQueueMapping // appID mapping to queues
 
 	// The partition write lock must not be held while manipulating an application.
 	// Since application objects handle their own locks there is no requirement to hold the partition lock
@@ -123,7 +133,7 @@ func (pc *PartitionContext) GetUserGroupResolverType() string {
 // initialPartitionFromConfig initialises a new partition.
 // If the silence flag is set to true, the function will not log queue creation or node sorting policy, update limit settings, or send a queue event.
 func (pc *PartitionContext) initialPartitionFromConfig(conf configs.PartitionConfig, silence bool) error {
-	if len(conf.Queues) == 0 || conf.Queues[0].Name != configs.RootQueue {
+	if len(conf.Queues) == 0 || strings.ToLower(conf.Queues[0].Name) != configs.RootQueue {
 		return fmt.Errorf("partition cannot be created without root queue")
 	}
 
@@ -151,16 +161,17 @@ func (pc *PartitionContext) initialPartitionFromConfig(conf configs.PartitionCon
 	// get the user group cache for the partition
 	pc.userGroupCache = security.GetUserGroupCache(conf.UserGroupResolver, security.GetConfigReader(), security.GetLdapAccess())
 	pc.updateNodeSortingPolicy(conf, silence)
-	pc.updatePreemption(conf)
+	// the partition is still being built and cannot be reached yet, so no lock is taken
+	pc.updatePreemption(conf) // +checklocksignore
 
 	// update limit settings: start at the root
 	if !silence {
-		return ugm.GetUserManager().UpdateConfig(queueConf, conf.Queues[0].Name)
+		return ugm.GetUserManager().UpdateConfig(queueConf, configs.RootQueue)
 	}
 	return nil
 }
 
-// NOTE: this is a lock free call. It should only be called holding the PartitionContext lock.
+// updateNodeSortingPolicy only updates the node collection, which has its own lock; callers do not hold the partition lock.
 // If the silence flag is set to true, the function will not log when setting the node sorting policy.
 func (pc *PartitionContext) updateNodeSortingPolicy(conf configs.PartitionConfig, silence bool) {
 	var configuredPolicy policies.SortingPolicy
@@ -177,6 +188,7 @@ func (pc *PartitionContext) updateNodeSortingPolicy(conf configs.PartitionConfig
 }
 
 // NOTE: this is a lock free call. It should only be called holding the PartitionContext lock.
+// +checklocks:pc.RWMutex
 func (pc *PartitionContext) updatePreemption(conf configs.PartitionConfig) {
 	pc.preemptionEnabled = conf.Preemption.Enabled == nil || *conf.Preemption.Enabled
 	pc.quotaPreemptionEnabled = conf.Preemption.QuotaPreemptionEnabled != nil && *conf.Preemption.QuotaPreemptionEnabled
@@ -185,7 +197,7 @@ func (pc *PartitionContext) updatePreemption(conf configs.PartitionConfig) {
 func (pc *PartitionContext) updatePartitionDetails(conf configs.PartitionConfig) error {
 	// the following piece of code (before pc.Lock()) must be performed without locking
 	// to avoid lock order differences between PartitionContext and AppPlacementManager
-	if len(conf.Queues) == 0 || conf.Queues[0].Name != configs.RootQueue {
+	if len(conf.Queues) == 0 || strings.ToLower(conf.Queues[0].Name) != configs.RootQueue {
 		return fmt.Errorf("partition cannot be created without root queue")
 	}
 	log.Log(log.SchedPartition).Info("Updating placement manager rules on config reload")
@@ -206,13 +218,14 @@ func (pc *PartitionContext) updatePartitionDetails(conf configs.PartitionConfig)
 	if _, err = root.ApplyConf(queueConf); err != nil {
 		return err
 	}
+	root.UpdateDynamicChildTemplates()
 	root.UpdateQueueProperties(nil)
 	// update the rest of the queues recursively
 	if err = pc.updateQueues(queueConf.Queues, root); err != nil {
 		return err
 	}
 	// update limit settings: start at the root
-	return ugm.GetUserManager().UpdateConfig(queueConf, conf.Queues[0].Name)
+	return ugm.GetUserManager().UpdateConfig(queueConf, configs.RootQueue)
 }
 
 // Process the config structure and create a queue info tree for this partition.
@@ -238,6 +251,7 @@ func (pc *PartitionContext) addQueue(conf []configs.QueueConfig, parent *objects
 // Update the passed in queues and then do this recursively for the children
 //
 // NOTE: this is a lock free call. It should only be called holding the PartitionContext lock.
+// +checklocks:pc.RWMutex
 func (pc *PartitionContext) updateQueues(config []configs.QueueConfig, parent *objects.Queue) error {
 	// get the name of the passed in queue
 	parentPath := parent.QueuePath + configs.DOT
@@ -258,6 +272,8 @@ func (pc *PartitionContext) updateQueues(config []configs.QueueConfig, parent *o
 				// ApplyConf sets sq.properties to only this queue's config properties; merge uses
 				// those properties directly instead of passing config again.
 				queue.MergeParentProperties()
+				// dynamic parent queues are not in the config and must follow the child template of this queue
+				queue.UpdateDynamicChildTemplates()
 			}
 		}
 		if err != nil {
@@ -312,7 +328,8 @@ func (pc *PartitionContext) IsRunning() bool {
 func (pc *PartitionContext) handlePartitionEvent(event objects.ObjectEvent) error {
 	err := pc.stateMachine.Event(context.Background(), event.String(), pc.Name)
 	if err == nil {
-		pc.stateTime = time.Now()
+		// YUNIKORN-3410: stateTime written without the partition lock while GetStateTime reads it under the read lock
+		pc.stateTime = time.Now() // +checklocksignore
 		return nil
 	}
 	// handle the same state transition not nil error (limit of fsm).
@@ -322,8 +339,8 @@ func (pc *PartitionContext) handlePartitionEvent(event objects.ObjectEvent) erro
 	return err
 }
 
-// Get the placement manager. The manager could change when we process the configuration changes
-// we thus need to lock.
+// Get the placement manager. The manager is set when the partition is created and never replaced,
+// a configuration change updates the rules on the manager itself.
 func (pc *PartitionContext) getPlacementManager() *placement.AppPlacementManager {
 	pc.RLock()
 	defer pc.RUnlock()
@@ -507,13 +524,21 @@ func (pc *PartitionContext) getRejectedApplication(appID string) *objects.Applic
 // getOrReviveApplication returns the application to add work to, bringing it back from the completed
 // list if the shim sent work for it after the core had already finished it. Returns nil when no
 // revivable application exists.
-// NOTE: this is a lock free call. It must NOT be called holding the PartitionContext lock.
 func (pc *PartitionContext) getOrReviveApplication(appID string) *objects.Application {
-	if app := pc.getApplication(appID); app != nil {
-		// moveTerminatedApp unsets the queue before it takes the partition lock, so an app can be
-		// visible here with no queue attached
-		if app.GetQueue() == nil && !pc.restoreAppQueue(app) {
-			return nil
+	pc.Lock()
+	defer pc.Unlock()
+	if app := pc.applications[appID]; app != nil {
+		if app.GetQueue() == nil {
+			if !app.EnsureRevivable() {
+				return nil
+			}
+			resolve := pc.resolveRevivedQueue(app)
+
+			// Reset the app state once revive is over; Move to running
+			app.EnsureRunnable()
+			if !resolve {
+				return nil
+			}
 		}
 		return app
 	}
@@ -522,29 +547,35 @@ func (pc *PartitionContext) getOrReviveApplication(appID string) *objects.Applic
 
 // reviveCompletedApplication moves the most recently completed generation of appID back into the
 // active application list and re-attaches its queue.
-// NOTE: this is a lock free call. It must NOT be called holding the PartitionContext lock.
+// +checklocks:pc.RWMutex
 func (pc *PartitionContext) reviveCompletedApplication(appID string) *objects.Application {
 	app := pc.takeCompletedApplication(appID)
 	if app == nil {
 		return nil
 	}
-	if !pc.restoreAppQueue(app) {
+	if !app.EnsureRevivable() {
+		return nil
+	}
+	if !pc.resolveRevivedQueue(app) {
 		// no queue to run in: hand it back to the completed list so it is not lost
-		pc.moveTerminatedApp(appID)
+		// Reset the app state only if revive fails; Move to completed
+		app.EnsureCompleted()
 		return nil
 	}
 	log.Log(log.SchedPartition).Info("reviving completed application for new work from the shim",
 		zap.String("partitionName", pc.Name),
 		zap.String("appID", appID),
 		zap.String("queue", app.GetQueuePath()))
+
+	// Move the app state to running as app has been revived successfully
+	app.EnsureRunnable()
 	return app
 }
 
 // takeCompletedApplication removes the latest completed generation of appID from the completed list
 // and returns it. Expired applications are past the point of no return and are left alone.
+// +checklocks:pc.RWMutex
 func (pc *PartitionContext) takeCompletedApplication(appID string) *objects.Application {
-	pc.Lock()
-	defer pc.Unlock()
 	// completed apps are re-keyed as appID + a negative unix timestamp, so the smallest suffix is
 	// the most recent generation. Compare keys to avoid taking an application lock under this one.
 	var latestKey string
@@ -571,44 +602,13 @@ func (pc *PartitionContext) takeCompletedApplication(appID string) *objects.Appl
 	return app
 }
 
-// restoreAppQueue re-attaches a leaf queue to an application that lost it on completion, recreating
-// the queue when it was cleaned up in the meantime. Returns false when no queue can be resolved.
-// NOTE: this is a lock free call. It must NOT be called holding the PartitionContext lock.
-func (pc *PartitionContext) restoreAppQueue(app *objects.Application) bool {
-	if pc.resolveRevivedQueue(app) == nil {
-		return false
-	}
-	// A moveTerminatedApp running concurrently can file this app as completed while we revive it; put
-	// it back on the active list and drop that completed generation so the maps stay consistent.
-	pc.ensureAppActive(app)
-	return true
-}
-
-// ensureAppActive makes the partition tracking consistent for a freshly revived application: it puts
-// the application back on the active list and drops any completed generation that still points at the
-// same application, covering a moveTerminatedApp that filed it as completed while the revival was in
-// flight.
-func (pc *PartitionContext) ensureAppActive(app *objects.Application) {
-	pc.Lock()
-	defer pc.Unlock()
-	appID := app.ApplicationID
-	pc.applications[appID] = app
-	for key, completed := range pc.completedApplications {
-		if completed == app {
-			delete(pc.completedApplications, key)
-		}
-	}
-}
-
 // resolveRevivedQueue resolves (recreating when needed) the leaf queue for a reviving application, records
 // the app-to-queue mapping, re-attaches the queue to the application and adds the application to the queue.
 // All of this happens under the lock: the queue can be empty, so the cleaner could otherwise remove it before
 // the application is added. A recreated queue gets the limits from the application tags back, an existing
 // queue keeps its limits. Returns nil when no leaf queue can be resolved.
-// NOTE: this call takes the PartitionContext lock. It must NOT be called holding the lock.
-func (pc *PartitionContext) resolveRevivedQueue(app *objects.Application) *objects.Queue {
-	pc.Lock()
-	defer pc.Unlock()
+// +checklocks:pc.RWMutex
+func (pc *PartitionContext) resolveRevivedQueue(app *objects.Application) bool {
 	queueName := app.GetQueuePath()
 	queue := pc.getQueueInternal(queueName)
 	if queue == nil {
@@ -624,7 +624,7 @@ func (pc *PartitionContext) resolveRevivedQueue(app *objects.Application) *objec
 				zap.String("appID", app.ApplicationID),
 				zap.String("queue", queueName),
 				zap.Error(err))
-			return nil
+			return false
 		}
 		setQueueLimitsFromTags(queue, app)
 	}
@@ -633,12 +633,12 @@ func (pc *PartitionContext) resolveRevivedQueue(app *objects.Application) *objec
 			zap.String("partitionName", pc.Name),
 			zap.String("appID", app.ApplicationID),
 			zap.String("queue", queueName))
-		return nil
+		return false
 	}
 	pc.appQueueMapping.AddAppQueueMapping(app.ApplicationID, queue)
 	app.RestoreQueue(queue)
 	queue.AddApplication(app)
-	return queue
+	return true
 }
 
 // GetQueue returns queue from the structure based on the fully qualified name.
@@ -654,7 +654,8 @@ func (pc *PartitionContext) GetQueue(name string) *objects.Queue {
 // The name is not syntax checked and must be valid.
 // Returns nil if the queue is not found otherwise the queue object.
 //
-// NOTE: this is a lock free call. It should only be called holding the PartitionContext lock.
+// getQueueInternal walks the queue hierarchy from the root. It needs no partition lock: root is set when the
+// partition is built and never replaced, and the walk uses the queue locks.
 func (pc *PartitionContext) getQueueInternal(name string) *objects.Queue {
 	// start at the root
 	queue := pc.root
@@ -852,6 +853,7 @@ func (pc *PartitionContext) removeNode(nodeID string) ([]*objects.Allocation, []
 // of the node object as updating the applications and queues is the only goal. Applications and queues are not accessible
 // from the node. The removed and confirmed allocations are returned.
 // NOTE: this is a lock free call. It must NOT be called holding the PartitionContext lock.
+// +checklocksexclude:pc.RWMutex
 func (pc *PartitionContext) removeNodeAllocations(node *objects.Node) ([]*objects.Allocation, []*objects.Allocation) {
 	released := make([]*objects.Allocation, 0)
 	confirmed := make([]*objects.Allocation, 0)
@@ -940,6 +942,8 @@ func (pc *PartitionContext) removeNodeAllocations(node *objects.Node) ([]*object
 			}
 		}
 		// check allocations on the app
+		// the ask must stay, allocate() needs it to unwind an allocation in progress
+		// UpdateAllocation() replaces it when shim adds the allocation back for a pod that survived the node removal
 		if app.RemoveAllocation(allocationKey, si.TerminationType_UNKNOWN_TERMINATION_TYPE) == nil {
 			log.Log(log.SchedPartition).Info("allocation is not found, skipping while removing the node",
 				zap.String("allocationKey", allocationKey),
@@ -1039,6 +1043,7 @@ func (pc *PartitionContext) tryPlaceholderAllocate() *objects.AllocationResult {
 
 // Process the allocation and make the left over changes in the partition.
 // NOTE: this is a lock free call. It must NOT be called holding the PartitionContext lock.
+// +checklocksexclude:pc.RWMutex
 func (pc *PartitionContext) allocate(result *objects.AllocationResult) *objects.AllocationResult {
 	// find the app make sure it still exists
 	appID := result.Request.GetApplicationID()
@@ -1266,6 +1271,9 @@ func (pc *PartitionContext) GetRejectedApplications() []*objects.Application {
 	return appList
 }
 
+// The map walked here is one of the partition tracking maps, so the partition lock has to be held
+// for the walk even though the map is reached through a parameter.
+// +checklocksread:pc.RWMutex
 func (pc *PartitionContext) getAppsStateInternal(appMap map[string]*objects.Application, state string) []string {
 	var apps []string
 	for appID, app := range appMap {
@@ -1303,6 +1311,7 @@ func (pc *PartitionContext) cleanupExpiredApps() {
 	for _, appID := range pc.getAppsByState(objects.Expired.String()) {
 		pc.Lock()
 		delete(pc.applications, appID)
+		pc.appQueueMapping.RemoveAppQueueMapping(appID)
 		pc.Unlock()
 	}
 	for _, appID := range pc.getRejectedAppsByState(objects.Expired.String()) {
@@ -1351,13 +1360,6 @@ func (pc *PartitionContext) UpdateAllocation(alloc *objects.Allocation) (bool, b
 		return pc.handleForeignAllocation(allocationKey, applicationID, nodeID, node, alloc)
 	}
 
-	// find application, reviving it if the shim sent work after the core completed it
-	app := pc.getOrReviveApplication(applicationID)
-	if app == nil {
-		metrics.GetSchedulerMetrics().IncSchedulingError()
-		return false, false, fmt.Errorf("failed to find application %s", applicationID)
-	}
-
 	// find node if one is specified
 	allocated := alloc.IsAllocated()
 	if allocated {
@@ -1377,8 +1379,26 @@ func (pc *PartitionContext) UpdateAllocation(alloc *objects.Allocation) (bool, b
 		return false, false, fmt.Errorf("allocation contains negative resources")
 	}
 
+	// Validate incoming work before lookup: reviving an application restores ownership and its queue.
+	app := pc.getOrReviveApplication(applicationID)
+	if app == nil {
+		metrics.GetSchedulerMetrics().IncSchedulingError()
+		return false, false, fmt.Errorf("failed to find application %s", applicationID)
+	}
+
 	// check to see if allocation exists already on app
 	existing := app.GetAllocationAsk(allocationKey)
+
+	// node removal keeps the asks of the removed allocations to unwind allocations in progress
+	// replace the ask when the shim adds the allocation back for a pod that survived the removal
+	if existing != nil && allocated && existing.IsAllocated() && !app.IsAllocationAssignedToApp(existing) {
+		log.Log(log.SchedPartition).Info("replacing the ask of an allocation removed with its node",
+			zap.String("partitionName", pc.Name),
+			zap.String("appID", applicationID),
+			zap.String("allocationKey", allocationKey))
+		pc.decReservationCount(app.RemoveAllocationAsk(allocationKey))
+		existing = nil
+	}
 
 	// handle new allocation
 	if existing == nil {
@@ -1561,21 +1581,26 @@ func (pc *PartitionContext) handleForeignAllocation(allocationKey, applicationID
 
 func (pc *PartitionContext) convertUGI(ugi *si.UserGroupInformation, forced bool) (security.UserGroup, error) {
 	pc.RLock()
-	defer pc.RUnlock()
-	return pc.userGroupCache.ConvertUGI(ugi, forced)
+	ugc := pc.userGroupCache
+	pc.RUnlock()
+	return ugc.ConvertUGI(ugi, forced)
 }
 
-// getOrStoreForeignAlloc returns whether the allocation already exists or stores it if it's new
+// getOrStoreForeignAlloc returns whether the allocation already exists and stores the latest reference
 func (pc *PartitionContext) getOrStoreForeignAlloc(alloc *objects.Allocation) bool {
 	pc.Lock()
 	defer pc.Unlock()
 	allocKey := alloc.GetAllocationKey()
 	existing := pc.foreignAllocs[allocKey]
-	if existing == nil {
-		pc.foreignAllocs[allocKey] = alloc
-		return false
+	if existing != nil && existing.IsPreempted() {
+		if err := alloc.MarkPreempted(); err != nil {
+			log.Log(log.SchedPartition).Debug("failed to preserve preempted state on foreign allocation update",
+				zap.String("allocationKey", allocKey),
+				zap.Error(err))
+		}
 	}
-	return true
+	pc.foreignAllocs[allocKey] = alloc
+	return existing != nil
 }
 
 // calculate overall nodes resource usage and returns a map as the result,
@@ -1593,6 +1618,8 @@ func (pc *PartitionContext) getOrStoreForeignAlloc(alloc *objects.Allocation) bo
 // if slice[9] = 3, this means there are 3 nodes resource usage is in the range 80% to 90%.
 //
 // NOTE: this is a lock free call. It must NOT be called holding the PartitionContext lock.
+// The body takes no lock of its own, so there is nothing for the derivation to work from.
+// +checklocksexclude:pc.RWMutex
 func (pc *PartitionContext) calculateNodesResourceUsage() map[string][]int {
 	nodesCopy := pc.GetNodes()
 	mapResult := make(map[string][]int)
@@ -1809,7 +1836,7 @@ func (pc *PartitionContext) rollbackAllocation(appID, allocationKey string, app 
 	queue := app.GetQueue()
 	// Retrieve node ID before rolling back (RollbackAllocation clears it on the ask).
 	nodeID := app.GetAllocationNodeID(allocationKey)
-	res, err := app.RollbackAllocation(allocationKey)
+	alloc, err := app.RollbackAllocation(allocationKey)
 	if err != nil {
 		log.Log(log.SchedPartition).Warn("failed to rollback allocation",
 			zap.String("appID", appID),
@@ -1825,13 +1852,16 @@ func (pc *PartitionContext) rollbackAllocation(appID, allocationKey string, app 
 			zap.String("allocationKey", allocationKey),
 			zap.String("nodeID", nodeID))
 	}
-	if err := queue.DecAllocatedResource(res); err != nil {
+	if err := queue.DecAllocatedResource(alloc.GetAllocatedResource()); err != nil {
 		log.Log(log.SchedPartition).Warn("failed to release resources from queue during rollback",
 			zap.String("appID", appID),
 			zap.String("allocationKey", allocationKey),
 			zap.Error(err))
 	}
 	pc.updateAllocationCount(-1)
+	if alloc.IsPlaceholder() {
+		pc.decPhAllocationCount(1)
+	}
 	log.Log(log.SchedPartition).Info("allocation rolled back to pending ask",
 		zap.String("appID", appID),
 		zap.String("allocationKey", allocationKey),
@@ -1855,11 +1885,10 @@ func (pc *PartitionContext) updatePhAllocationCount(released []*objects.Allocati
 	}
 }
 
+// removeForeignAllocation removes the foreign allocation from the partition and the node.
+// NOTE: this is a lock free call. It must NOT be called holding the PartitionContext lock.
 func (pc *PartitionContext) removeForeignAllocation(allocID string) {
-	pc.Lock()
-	defer pc.Unlock()
-	alloc := pc.foreignAllocs[allocID]
-	delete(pc.foreignAllocs, allocID)
+	alloc := pc.deleteForeignAlloc(allocID)
 	if alloc == nil {
 		log.Log(log.SchedPartition).Debug("Tried to remove a non-existing foreign allocation",
 			zap.String("allocationID", allocID))
@@ -1880,6 +1909,15 @@ func (pc *PartitionContext) removeForeignAllocation(allocID string) {
 		zap.String("allocationID", allocID),
 		zap.String("nodeID", nodeID))
 	node.RemoveAllocation(allocID)
+}
+
+// deleteForeignAlloc removes the foreign allocation from the partition and returns it
+func (pc *PartitionContext) deleteForeignAlloc(allocID string) *objects.Allocation {
+	pc.Lock()
+	defer pc.Unlock()
+	alloc := pc.foreignAllocs[allocID]
+	delete(pc.foreignAllocs, allocID)
+	return alloc
 }
 
 func (pc *PartitionContext) GetCurrentState() string {
@@ -1915,21 +1953,20 @@ func (pc *PartitionContext) IsQuotaPreemptionEnabled() bool {
 }
 
 func (pc *PartitionContext) moveTerminatedApp(appID string) {
-	app := pc.getApplication(appID)
+	pc.Lock()
+	defer pc.Unlock()
+	app := pc.applications[appID]
 	// nothing to do if the app is not found on the partition
 	if app == nil {
 		log.Log(log.SchedPartition).Debug("Application already removed from app list",
 			zap.String("appID", appID))
 		return
 	}
-	// enter_Completed dispatches this on its own goroutine, so the app can have been revived in the
-	// meantime: moving it now would strip the queue off a running application. Detach the queue and
-	// decide to complete in a single step under the application lock so it cannot race the revival.
 	queue, ok := app.DetachQueueForCompletion()
 	if !ok {
-		log.Log(log.SchedPartition).Info("Application was revived before cleanup, not removing it",
+		log.Log(log.SchedPartition).Info("Application is already under regular completion or revival process, not removing it",
 			zap.String("appID", appID),
-			zap.String("app status", app.CurrentState()))
+			zap.String("appState", app.CurrentState()))
 		return
 	}
 	if queue != nil {
@@ -1939,20 +1976,11 @@ func (pc *PartitionContext) moveTerminatedApp(appID string) {
 	newID := appID + strconv.FormatInt(-(time.Now()).Unix(), 10)
 	log.Log(log.SchedPartition).Info("Removing terminated application from the application list",
 		zap.String("appID", appID),
-		zap.String("app status", app.CurrentState()))
+		zap.String("appState", app.CurrentState()))
 	app.LogAppSummary(pc.RmID)
-	pc.Lock()
-	defer pc.Unlock()
-	// A revival can start the moment the queue is detached above (the shim sees an app with no queue)
-	// and re-attach a queue through restoreAppQueue/ensureAppActive. The revived flag is read lock
-	// free, so it is safe to check while holding the partition lock: leave a revived app active and
-	// let the revival own the active-list entry.
-	if app.IsRevived() {
-		log.Log(log.SchedPartition).Info("Application revived during cleanup, leaving it on the active list",
-			zap.String("appID", appID))
-		return
-	}
 	delete(pc.applications, appID)
+	// only active applications need the mapping, a revival adds it back in resolveRevivedQueue
+	pc.appQueueMapping.RemoveAppQueueMapping(appID)
 	pc.completedApplications[newID] = app
 }
 

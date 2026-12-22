@@ -83,6 +83,23 @@ func TestCleanQueues(t *testing.T) {
 	assert.Equal(t, 0, len(p.root.GetCopyOfChildren()))
 }
 
+// Removing the partition marks root for removal: the cleaner must remove the children and root without a panic.
+func TestCleanQueuesRemovedPartition(t *testing.T) {
+	p := createPartitionContext(t)
+	// stop the resolver
+	defer p.userGroupCache.Stop()
+
+	_, err := p.createQueue("root.test", security.UserGroup{})
+	assert.NilError(t, err)
+
+	p.partitionManager.remove()
+	assert.Assert(t, p.root.IsDraining())
+
+	// must not panic on the root queue that has no parent
+	p.partitionManager.cleanQueues(p.root)
+	assert.Equal(t, 0, len(p.root.GetCopyOfChildren()))
+}
+
 func TestRemoveAll(t *testing.T) {
 	p := createPartitionContext(t)
 	// stop the resolver
@@ -167,7 +184,7 @@ func TestCleanQueuesReviveApplication(t *testing.T) {
 		// completing the application empties the queue so the cleaner can remove it
 		app.SetState(objects.Completed.String())
 		p.moveTerminatedApp(appID)
-		assert.Assert(t, p.reviveCompletedApplication(appID) == app, "application %s should be revived", appID)
+		assert.Assert(t, p.getOrReviveApplication(appID) == app, "application %s should be revived", appID)
 		assert.Assert(t, app.GetQueue() == p.GetQueue(queueName), "application %s revived into a queue that is not in the hierarchy", appID)
 		assert.Assert(t, app.GetQueue().GetApplication(appID) == app, "application %s should be in the queue", appID)
 		// empty the queue again so the cleaner can remove it

@@ -249,6 +249,28 @@ partitions:
                     cpu: "200"
 `
 
+const wildcardGroupLimitsConfig = `
+partitions:
+    - name: default
+      queues:
+        - name: root
+          parent: true
+          submitacl: '*'
+          queues:
+            - name: default
+              limits:
+                - limit: ""
+                  groups:
+                    - othergroup
+                  maxresources:
+                    cpu: "100"
+                - limit: ""
+                  groups:
+                    - "*"
+                  maxresources:
+                    cpu: "200"
+`
+
 const placementRuleConfig = `
 partitions:
     - name: default
@@ -390,6 +412,33 @@ func TestValidateConf(t *testing.T) {
 		assert.Equal(t, vcr.Allowed, test.expectedResponse.Allowed, "allowed flag incorrect")
 		assert.Equal(t, vcr.Reason, test.expectedResponse.Reason, "response text not as expected")
 	}
+}
+
+func TestValidateConfSize(t *testing.T) {
+	// generate large content just under the limit
+	post := strings.Builder{}
+	post.Grow(int(common.RequestReadLimit) - 1)
+	for range common.RequestReadLimit {
+		post.WriteByte('a')
+	}
+	req, err := http.NewRequest("POST", "", strings.NewReader(post.String()))
+	assert.NilError(t, err, "new http request must not return an error")
+	resp := httptest.NewRecorder()
+	validateConf(resp, req)
+	assert.Equal(t, resp.Code, http.StatusOK)
+	var vcr dao.ValidateConfResponse
+	err = json.Unmarshal(resp.Body.Bytes(), &vcr)
+	assert.NilError(t, err, unmarshalError)
+	assert.Equal(t, vcr.Allowed, false, "corrupt yaml should have failed")
+	// add bytes to go over the limit
+	post.WriteString("bb")
+	req, err = http.NewRequest("POST", "", strings.NewReader(post.String()))
+	assert.NilError(t, err, "new http request must not return an error")
+	resp = httptest.NewRecorder()
+	validateConf(resp, req)
+	assert.Equal(t, resp.Code, http.StatusRequestEntityTooLarge)
+	err = json.Unmarshal(resp.Body.Bytes(), &vcr)
+	assert.NilError(t, err, unmarshalError)
 }
 
 func TestValidateConfChecksum(t *testing.T) {
@@ -603,7 +652,7 @@ func TestGetConfigYAML(t *testing.T) {
 	configs.SetConfigMap(updatedExtraConf)
 
 	// check that we return yaml by default, unmarshal will error when we don't
-	req.Header.Set("Accept", "unknown")
+	req.Header.Set(HeaderAccept, "unknown")
 	resp = &MockResponseWriter{}
 	getClusterConfig(resp, req)
 	err = yaml.Unmarshal(resp.outputBytes, conf)
@@ -622,7 +671,7 @@ func TestGetConfigJSON(t *testing.T) {
 	// No err check: new request always returns correctly
 	//nolint: errcheck
 	req, _ := http.NewRequest("GET", "", nil)
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set(HeaderAccept, HeaderJSONAccept)
 	resp := &MockResponseWriter{}
 	getClusterConfig(resp, req)
 
@@ -1358,6 +1407,7 @@ func TestGetPartitionNode(t *testing.T) {
 	// create test allocations
 	resAlloc1 := resources.NewResourceFromMap(map[string]resources.Quantity{siCommon.Memory: 500, siCommon.CPU: 300})
 	resAlloc2 := resources.NewResourceFromMap(map[string]resources.Quantity{siCommon.Memory: 300, siCommon.CPU: 500})
+	resAlloc3 := resources.NewResourceFromMap(map[string]resources.Quantity{siCommon.Memory: 100, siCommon.CPU: 100})
 	alloc1 := newAlloc("alloc-1", appID, node1ID, resAlloc1)
 	err = partition.AddNode(node1)
 	assert.NilError(t, err, "add node to partition should not have failed")
@@ -1371,6 +1421,10 @@ func TestGetPartitionNode(t *testing.T) {
 	falloc2 := newForeignAlloc("foreign-2", node1ID, resAlloc2, siCommon.AllocTypeStatic, 123)
 	_, allocCreated, err = partition.UpdateAllocation(falloc2)
 	assert.NilError(t, err, "add falloc-2 should not have failed")
+	assert.Check(t, allocCreated)
+	falloc3 := newForeignAlloc("foreign-3", node1ID, resAlloc3, siCommon.AllocTypeNonPreemptable, 456)
+	_, allocCreated, err = partition.UpdateAllocation(falloc3)
+	assert.NilError(t, err, "add falloc-3 should not have failed")
 	assert.Check(t, allocCreated)
 
 	alloc2 := newAlloc("alloc-2", appID, node2ID, resAlloc2)
@@ -1392,13 +1446,18 @@ func TestGetPartitionNode(t *testing.T) {
 	err = json.Unmarshal(resp.outputBytes, &nodeInfo)
 	assert.NilError(t, err, unmarshalError)
 	assertNodeInfo(t, &nodeInfo, node1ID, "alloc-1", attributesOfnode1, map[string]int64{"memory": 50, "vcore": 30})
-	assert.Equal(t, 2, len(nodeInfo.ForeignAllocations))
-	if nodeInfo.ForeignAllocations[0].AllocationKey == "foreign-1" {
-		assertForeignAllocation(t, "foreign-1", "0", node1ID, resAlloc1, true, nodeInfo.ForeignAllocations[0])
-		assertForeignAllocation(t, "foreign-2", "123", node1ID, resAlloc2, false, nodeInfo.ForeignAllocations[1])
-	} else {
-		assertForeignAllocation(t, "foreign-1", "0", node1ID, resAlloc1, true, nodeInfo.ForeignAllocations[1])
-		assertForeignAllocation(t, "foreign-2", "123", node1ID, resAlloc2, false, nodeInfo.ForeignAllocations[0])
+	assert.Equal(t, 3, len(nodeInfo.ForeignAllocations))
+	for _, fInfo := range nodeInfo.ForeignAllocations {
+		switch fInfo.AllocationKey {
+		case "foreign-1":
+			assertForeignAllocation(t, "foreign-1", "0", node1ID, resAlloc1, true, fInfo)
+		case "foreign-2":
+			assertForeignAllocation(t, "foreign-2", "123", node1ID, resAlloc2, false, fInfo)
+		case "foreign-3":
+			assertForeignAllocation(t, "foreign-3", "456", node1ID, resAlloc3, false, fInfo)
+		default:
+			t.Fatalf("unexpected foreign allocation key: %s", fInfo.AllocationKey)
+		}
 	}
 
 	// Test node id is missing
@@ -1443,10 +1502,13 @@ func assertForeignAllocation(t *testing.T, key, priority, nodeID string, expecte
 	assert.Assert(t, resources.Equals(resFromInfo, expectedRes))
 	assert.Equal(t, preemptable, info.Preemptable)
 	assert.Equal(t, 1, len(info.AllocationTags))
-	if info.AllocationKey == "foreign-1" {
+	switch info.AllocationKey {
+	case "foreign-1":
 		assert.Equal(t, siCommon.AllocTypeDefault, info.AllocationTags[siCommon.Foreign])
-	} else {
+	case "foreign-2":
 		assert.Equal(t, siCommon.AllocTypeStatic, info.AllocationTags[siCommon.Foreign])
+	case "foreign-3":
+		assert.Equal(t, siCommon.AllocTypeNonPreemptable, info.AllocationTags[siCommon.Foreign])
 	}
 }
 
@@ -2293,6 +2355,38 @@ func TestSpecificGroupResourceUsage(t *testing.T) {
 	assert.Equal(t, errInfo.StatusCode, http.StatusBadRequest)
 }
 
+func TestWildcardGroupResourceUsage(t *testing.T) {
+	// testuser is not in othergroup: the usage is tracked by the wildcard group
+	prepareUserAndGroupContext(t, wildcardGroupLimitsConfig)
+	// prepareUserAndGroupContext hides creating a new context so make sure we clean up after use
+	defer schedulerContext.Load().Stop()
+	expected := &dao.GroupResourceUsageDAOInfo{
+		GroupName:    common.Wildcard,
+		Applications: []string{"app-1"},
+		Queues: &dao.ResourceUsageDAOInfo{
+			QueuePath:           "root",
+			ResourceUsage:       map[string]int64{"vcore": 1},
+			RunningApplications: []string{"app-1"},
+			Children: []*dao.ResourceUsageDAOInfo{
+				{
+					QueuePath:           "root.default",
+					ResourceUsage:       map[string]int64{"vcore": 1},
+					MaxResources:        map[string]int64{"cpu": 200},
+					RunningApplications: []string{"app-1"},
+				},
+			},
+		},
+	}
+	// plain and escaped wildcard
+	for _, group := range []string{common.Wildcard, url.QueryEscape(common.Wildcard)} {
+		req, err := createRequest(t, "/ws/v1/partition/default/usage/group", map[string]string{"group": group})
+		assert.NilError(t, err)
+		resp := &MockResponseWriter{}
+		getGroupResourceUsage(resp, req)
+		assertGroupExists(t, resp, expected)
+	}
+}
+
 func TestUsersAndGroupsResourceUsage(t *testing.T) {
 	prepareUserAndGroupContext(t, groupsLimitsConfig)
 	// prepareUserAndGroupContext hides creating a new context so make sure we clean up after use
@@ -2352,12 +2446,19 @@ func TestGetEvents(t *testing.T) {
 	prepareSchedulerContext(t)
 	// prepareSchedulerContext hides creating a new context so make sure we clean up after use
 	defer schedulerContext.Load().Stop()
+
+	// empty buffer
+	events.Init()
+	checkNoEvents(t, "")
+
 	appEvent, nodeEvent, queueEvent := addEvents(t)
 
 	checkAllEvents(t, []*si.EventRecord{appEvent, nodeEvent, queueEvent})
 
 	checkSingleEvent(t, appEvent, "count=1")
 	checkSingleEvent(t, queueEvent, "start=2")
+	// start after highest id
+	checkNoEvents(t, "start=3")
 
 	// illegal requests
 	checkIllegalBatchRequest(t, "count=xyz", `strconv.ParseUint: parsing "xyz": invalid syntax`)
@@ -2466,6 +2567,7 @@ func TestGetStream_NotFlusherImpl(t *testing.T) {
 	var req *http.Request
 	req, err := http.NewRequest("GET", "/ws/v1/events/stream", strings.NewReader(""))
 	assert.NilError(t, err)
+	req.RemoteAddr = "10.0.0.1:9889"
 	resp := &MockResponseWriter{}
 
 	getStream(resp, req)
@@ -2509,6 +2611,7 @@ func TestGetStream_Count(t *testing.T) {
 	req = req.Clone(cancelCtx)
 	defer cancel()
 	req.URL.RawQuery = "count=2"
+	req.RemoteAddr = "10.0.0.1:9889"
 	go func() {
 		time.Sleep(100 * time.Millisecond)
 		cancel()
@@ -2529,6 +2632,7 @@ func TestGetStream_Count(t *testing.T) {
 	req = req.Clone(cancelCtx)
 	defer cancel()
 	req.URL.RawQuery = "count=xyz"
+	req.RemoteAddr = "10.0.0.1:9889"
 	getStream(resp, req)
 	output = make([]byte, 256)
 	n, err = resp.Body.Read(output)
@@ -2625,6 +2729,58 @@ func TestGetStream_Limit(t *testing.T) {
 	assertGetStreamError(t, false, req, resp, http.StatusServiceUnavailable, "Too many streaming connections")
 }
 
+func TestGetStreamIllegalHost(t *testing.T) {
+	setup(t, configDefault, 1)
+	defer schedulerContext.Load().Stop()
+	ev, req := initEventsAndCreateRequest(t)
+	req = req.Clone(t.Context())
+	defer ev.Stop()
+	req.RemoteAddr = "10.0.0.1" // missing port ipv4
+	resp := httptest.NewRecorder()
+	getStream(resp, req)
+	output := make([]byte, 256)
+	n, err := resp.Body.Read(output)
+	assert.NilError(t, err)
+	assert.Equal(t, http.StatusInternalServerError, resp.Code)
+	assertYunikornError(t, string(output[:n]), "Unable to determine requesting host")
+	req.RemoteAddr = "[2001:db8:0:1:1:1:1:1]" // missing port ipv6
+	getStream(resp, req)
+	output = make([]byte, 256)
+	n, err = resp.Body.Read(output)
+	assert.NilError(t, err)
+	assert.Equal(t, http.StatusInternalServerError, resp.Code)
+	assertYunikornError(t, string(output[:n]), "Unable to determine requesting host")
+	req.RemoteAddr = "[2001:db8:0:1:1:1:1:1:10" // incorrect brackets for ipv6
+	getStream(resp, req)
+	output = make([]byte, 256)
+	n, err = resp.Body.Read(output)
+	assert.NilError(t, err)
+	assert.Equal(t, http.StatusInternalServerError, resp.Code)
+	assertYunikornError(t, string(output[:n]), "Unable to determine requesting host")
+}
+
+func TestGetStreamHostHeader(t *testing.T) {
+	setup(t, configDefault, 1)
+	defer schedulerContext.Load().Stop()
+	ev, req := initEventsAndCreateRequest(t)
+	req = req.Clone(t.Context())
+	defer ev.CloseAllStreams()
+	defer ev.Stop()
+	req.RemoteAddr = "10.0.0.1:10000"
+	req.Header.Add("Host", "host_overridden")
+	go getStream(NewResponseRecorderWithDeadline(), req)
+	// wait until the StreamingLimiter.AddHost() calls
+	err := common.WaitForCondition(time.Millisecond, time.Second, func() bool {
+		streamingLimiter.Lock()
+		defer streamingLimiter.Unlock()
+		return streamingLimiter.streams == 1
+	})
+	assert.NilError(t, err)
+	streams := ev.GetEventStreams()
+	assert.Equal(t, len(streams), 1, "expected stream to be created")
+	assert.Equal(t, streams[0].Name, "10.0.0.1")
+}
+
 func assertGetStreamError(t *testing.T, withUUID bool, req *http.Request, resp any, statusCode int, expectedMsg string) {
 	t.Helper()
 	var response *http.Response
@@ -2665,9 +2821,9 @@ func initEventsAndCreateRequest(t *testing.T) (*events.EventSystemImpl, *http.Re
 	ev := events.GetEventSystem().(*events.EventSystemImpl) //nolint:errcheck
 	ev.StartServiceWithPublisher(false)
 
-	var req *http.Request
 	req, err := http.NewRequest("GET", "/ws/v1/events/stream", strings.NewReader(""))
 	assert.NilError(t, err)
+	req.RemoteAddr = "10.0.0.1:9889"
 
 	return ev, req
 }
@@ -2754,6 +2910,17 @@ func checkSingleEvent(t *testing.T, event *si.EventRecord, query string) {
 	assert.Assert(t, eventDao.InstanceUUID != "")
 	assert.Equal(t, 1, len(eventDao.EventRecords))
 	compareEvents(t, event, eventDao.EventRecords[0])
+}
+
+func checkNoEvents(t *testing.T, query string) {
+	t.Helper()
+	req, err := http.NewRequest("GET", "/ws/v1/events/batch?"+query, strings.NewReader(""))
+	assert.NilError(t, err)
+	rr := httptest.NewRecorder()
+	http.HandlerFunc(getEvents).ServeHTTP(rr, req)
+	assert.Equal(t, http.StatusOK, rr.Code)
+	// clients must get an empty list, not null
+	assert.Assert(t, strings.Contains(rr.Body.String(), `"EventRecords":[]`), "unexpected response: %s", rr.Body.String())
 }
 
 func checkIllegalBatchRequest(t *testing.T, query, msg string) {
@@ -3067,4 +3234,29 @@ func newForeignAlloc(allocationKey string, nodeID string, resAlloc *resources.Re
 		},
 		Priority: priority,
 	})
+}
+
+func Test_writeHeaders(t *testing.T) {
+	tests := []struct {
+		name   string
+		method string
+	}{
+		{"get", http.MethodGet},
+		{"post", http.MethodPost},
+		{"options", http.MethodOptions},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			allowMethods := "GET, OPTIONS"
+			if tt.method == http.MethodPost {
+				allowMethods = "OPTIONS, POST"
+			}
+			w := httptest.NewRecorder()
+			writeHeaders(w, tt.method)
+			assert.Equal(t, len(w.Result().Header), 3, "expecting 3 headers by default")
+			assert.Equal(t, w.Result().Header[HeaderContentType][0], HeaderJSON)
+			assert.Equal(t, w.Result().Header[HeaderAllowHeaders][0], HeadersAllowed)
+			assert.Equal(t, w.Result().Header[HeaderAllowMethods][0], allowMethods)
+		})
+	}
 }

@@ -40,15 +40,21 @@ const (
 	UnknownInstanceType = "UNKNOWN"
 )
 
+// +lockclass:Node
+// +checklocksguardedby:RWMutex
 type Node struct {
 	// Fields for fast access These fields are considered read only.
 	// Values should only be set when creating a new node and never changed.
-	NodeID    string
-	Hostname  string
-	Rackname  string
+	// +checklocksunguarded
+	NodeID string
+	// +checklocksunguarded
+	Hostname string
+	// +checklocksunguarded
+	Rackname string
+	// +checklocksunguarded
 	Partition string
 
-	// Private fields need protection
+	// +checklocksunguarded
 	attributes        map[string]string
 	totalResource     *resources.Resource
 	occupiedResource  *resources.Resource
@@ -60,7 +66,8 @@ type Node struct {
 	reservations           map[string]*reservation // a map of reservations
 	reservationExpiredTime time.Time               // last time a reservation on this node was cancelled as it expired
 	listeners              []NodeListener          // a list of node listeners
-	nodeEvents             *schedEvt.NodeEvents
+	// +checklocksunguarded
+	nodeEvents *schedEvt.NodeEvents
 
 	locking.RWMutex
 }
@@ -96,12 +103,14 @@ func NewNode(proto *si.NodeInfo) *Node {
 	return sn
 }
 
+// YUNIKORN-3415: guarded fields read without the lock; String() runs under the node lock elsewhere so it cannot lock
+// +lockstringerignore
 func (sn *Node) String() string {
 	if sn == nil {
 		return "node is nil"
 	}
 	return fmt.Sprintf("NodeID %s, Partition %s, Schedulable %t, Total %s, Allocated %s, #allocations %d",
-		sn.NodeID, sn.Partition, sn.schedulable, sn.totalResource, sn.allocatedResource, len(sn.allocations))
+		sn.NodeID, sn.Partition, sn.schedulable, sn.totalResource, sn.allocatedResource, len(sn.allocations)) // +checklocksignore
 }
 
 // Set the attributes and fast access fields.
@@ -146,7 +155,7 @@ func (sn *Node) GetInstanceType() string {
 func (sn *Node) GetReservationKeys() []string {
 	sn.RLock()
 	defer sn.RUnlock()
-	keys := make([]string, 0)
+	keys := make([]string, 0, len(sn.reservations))
 	for key := range sn.reservations {
 		keys = append(keys, key)
 	}
@@ -189,6 +198,7 @@ func (sn *Node) GetOccupiedResource() *resources.Resource {
 }
 
 func (sn *Node) UpdateAllocatedResource(delta *resources.Resource) {
+	defer sn.notifyListeners()
 	sn.Lock()
 	defer sn.Unlock()
 	sn.allocatedResource.AddTo(delta)
@@ -211,6 +221,7 @@ func (sn *Node) SetOccupiedResource(occupiedResource *resources.Resource) {
 
 // refresh node available resource based on the latest total, allocated and occupied resources.
 // this call assumes the caller already acquires the lock.
+// +checklocks:sn.RWMutex
 func (sn *Node) refreshAvailableResource() {
 	sn.availableResource = sn.totalResource.Clone()
 	sn.availableResource.SubFrom(sn.allocatedResource)
@@ -249,6 +260,7 @@ func (sn *Node) GetForeignAllocations() []*Allocation {
 	return sn.getAllocations(true)
 }
 
+// +checklocksread:sn.RWMutex
 func (sn *Node) getAllocations(foreign bool) []*Allocation {
 	arr := make([]*Allocation, 0)
 	for _, v := range sn.allocations {
@@ -331,7 +343,7 @@ func (sn *Node) FitInNode(resRequest *resources.Resource) bool {
 func (sn *Node) RemoveAllocation(allocationKey string) *Allocation {
 	var alloc *Allocation
 	defer func() {
-		if alloc != nil && !alloc.IsForeign() {
+		if alloc != nil {
 			sn.notifyListeners()
 		}
 	}()
@@ -377,15 +389,28 @@ func (sn *Node) AddAllocation(alloc *Allocation) {
 
 // UpdateForeignAllocation updates a foreign allocation and re-calculates the available/occupied resources
 func (sn *Node) UpdateForeignAllocation(alloc *Allocation) *Allocation {
+	var existing *Allocation
+	defer func() {
+		if existing != nil {
+			sn.notifyListeners()
+		}
+	}()
 	sn.Lock()
 	defer sn.Unlock()
 	key := alloc.GetAllocationKey()
-	existing := sn.allocations[key]
+	existing = sn.allocations[key]
 	sn.allocations[key] = alloc
 	if existing == nil {
 		log.Log(log.SchedNode).Debug("unknown allocation to update",
 			zap.String("allocationKey", key))
 		return nil
+	}
+	if existing.IsPreempted() {
+		if err := alloc.MarkPreempted(); err != nil {
+			log.Log(log.SchedNode).Debug("failed to preserve preempted state on foreign allocation update",
+				zap.String("allocationKey", key),
+				zap.Error(err))
+		}
 	}
 
 	existingResource := existing.GetAllocatedResource().Clone()
@@ -412,7 +437,7 @@ func (sn *Node) addAllocationInternal(alloc *Allocation, force bool) bool {
 	foreign := alloc.IsForeign()
 	defer func() {
 		// check result to ensure we don't notify listeners unnecessarily
-		if result && !foreign {
+		if result {
 			sn.notifyListeners()
 		}
 	}()
@@ -722,6 +747,8 @@ func (sn *Node) RemoveListener(listener NodeListener) {
 }
 
 // Notifies listeners of changes to this node. This method must not be called while locks are held.
+// The body only reads the lock, so the derivation would exclude a writer alone: keep the wider rule.
+// +checklocksexclude:sn.RWMutex
 func (sn *Node) notifyListeners() {
 	for _, listener := range sn.getListeners() {
 		listener.NodeUpdated(sn)

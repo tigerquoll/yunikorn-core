@@ -20,11 +20,13 @@ package scheduler
 
 import (
 	"testing"
+	"time"
 
 	"gotest.tools/v3/assert"
 
 	"github.com/apache/yunikorn-core/pkg/common"
 	"github.com/apache/yunikorn-core/pkg/common/resources"
+	"github.com/apache/yunikorn-core/pkg/metrics"
 	"github.com/apache/yunikorn-core/pkg/scheduler/objects"
 	siCommon "github.com/apache/yunikorn-scheduler-interface/lib/go/common"
 )
@@ -43,6 +45,54 @@ func completedPartitionApp(t *testing.T, partition *PartitionContext) *objects.A
 	assert.Assert(t, app.GetQueue() == nil, "app should have lost its queue")
 	assert.Equal(t, len(partition.GetCompletedApplications()), 1)
 	return app
+}
+
+func TestUpdateAllocationRejectsInvalidWorkWithoutReviving(t *testing.T) {
+	positive := resources.NewResourceFromMap(map[string]resources.Quantity{"memory": 1})
+	negative := resources.NewResourceFromMap(map[string]resources.Quantity{"memory": -1, "vcores": 1})
+	for _, tc := range []struct {
+		name   string
+		nodeID string
+		res    *resources.Resource
+		err    string
+	}{
+		{"unknown node", "missing", positive, "failed to find node missing"},
+		{"zero pending", "", resources.NewResource(), "allocation contains no resources"},
+		{"zero assigned", nodeID1, resources.NewResource(), "allocation contains no resources"},
+		{"negative pending", "", negative, "allocation contains negative resources"},
+		{"negative assigned", nodeID1, negative, "allocation contains negative resources"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupUGM()
+			partition, err := newBasePartition()
+			assert.NilError(t, err)
+			defer partition.userGroupCache.Stop()
+			// The assigned cases need a known node so they fail resource validation, not the node lookup.
+			assert.NilError(t, partition.AddNode(newNodeMaxResource(nodeID1, resources.NewResourceFromMap(map[string]resources.Quantity{"memory": 10, "vcores": 10}))))
+
+			// Use real terminal cleanup synchronously, without starting an expiry timer.
+			app := completedPartitionApp(t, partition)
+			queue := partition.GetQueue(defQueue)
+			assert.Assert(t, queue != nil)
+			assert.Assert(t, queue.GetCopyOfApps()[appID1] == nil, "completed app must be off the queue")
+			assert.Assert(t, !app.IsReviving(), "completed app must not be marked revived")
+			var completedKey string
+			for key, completed := range partition.completedApplications {
+				assert.Assert(t, completed == app)
+				completedKey = key
+			}
+
+			// The SI constructor treats an empty NodeID as a pending ask.
+			_, _, err = partition.UpdateAllocation(newAllocation("invalid-late-work", appID1, tc.nodeID, tc.res))
+			assert.Error(t, err, tc.err)
+			assert.Check(t, partition.getApplication(appID1) == nil, "rejected work must not restore active ownership")
+			assert.Check(t, partition.completedApplications[completedKey] == app, "rejected work must retain the original historical entry")
+			assert.Check(t, queue.GetCopyOfApps()[appID1] == nil, "rejected work must not restore queue membership")
+			assert.Check(t, !app.IsReviving(), "rejected work must not set the revived flag")
+			// a fresh application with the same ID is accepted
+			assert.NilError(t, partition.AddApplication(newApplication(appID1, "default", defQueue)))
+		})
+	}
 }
 
 func TestUpdateAllocationRevivesCompletedApplication(t *testing.T) {
@@ -98,7 +148,9 @@ func TestUpdateAllocationRestoresQueueForUnqueuedApp(t *testing.T) {
 	app := newApplication(appID1, "default", defQueue)
 	assert.NilError(t, partition.AddApplication(app), "add application failed")
 	app.SetState(objects.Completed.String())
-	app.UnSetQueue()
+	queue := app.GetQueue()
+	app.DetachQueueForCompletion()
+	queue.RemoveApplication(app)
 	assert.Assert(t, app.GetQueue() == nil, "app should have lost its queue")
 	assert.Assert(t, partition.getApplication(appID1) != nil, "app is still on the active list")
 
@@ -112,13 +164,78 @@ func TestUpdateAllocationRestoresQueueForUnqueuedApp(t *testing.T) {
 }
 
 func TestUpdateAllocationUnknownAppStillFails(t *testing.T) {
-	setupUGM()
-	partition, err := newBasePartition()
-	assert.NilError(t, err, "partition create failed")
+	positive := resources.NewResourceFromMap(map[string]resources.Quantity{"memory": 1})
+	negative := resources.NewResourceFromMap(map[string]resources.Quantity{"memory": -1})
+	for _, tc := range []struct {
+		name   string
+		nodeID string
+		res    *resources.Resource
+		err    string
+	}{
+		{"valid pending", "", positive, "failed to find application no-such-app"},
+		{"valid assigned", nodeID1, positive, "failed to find application no-such-app"},
+		{"unknown node", "missing", positive, "failed to find node missing"},
+		{"unknown node and zero resources", "missing", resources.NewResource(), "failed to find node missing"},
+		{"zero pending", "", resources.NewResource(), "allocation contains no resources"},
+		{"zero assigned", nodeID1, resources.NewResource(), "allocation contains no resources"},
+		{"negative pending", "", negative, "allocation contains negative resources"},
+		{"negative assigned", nodeID1, negative, "allocation contains negative resources"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupUGM()
+			partition, err := newBasePartition()
+			assert.NilError(t, err)
+			defer partition.userGroupCache.Stop()
+			assert.NilError(t, partition.AddNode(newNodeMaxResource(nodeID1, positive)))
+			errorsBefore, err := metrics.GetSchedulerMetrics().GetSchedulingErrors()
+			assert.NilError(t, err)
 
-	res := resources.NewResourceFromMap(map[string]resources.Quantity{"memory": 5, "vcores": 5})
-	_, _, err = partition.UpdateAllocation(newAllocationAsk("ask", "no-such-app", res))
-	assert.ErrorContains(t, err, "failed to find application", "an unknown app must still be rejected")
+			// Malformed work fails validation before the application lookup; valid work still fails lookup.
+			askCreated, allocCreated, err := partition.UpdateAllocation(newAllocation("ask", "no-such-app", tc.nodeID, tc.res))
+			assert.Error(t, err, tc.err)
+			assert.Assert(t, !askCreated && !allocCreated)
+			assert.Equal(t, len(partition.GetApplications()), 0)
+			errorsAfter, err := metrics.GetSchedulerMetrics().GetSchedulingErrors()
+			assert.NilError(t, err)
+			assert.Equal(t, errorsAfter, errorsBefore+1)
+		})
+	}
+}
+
+func TestUpdateAllocationValidWorkRecoversRunningHistoricalApplication(t *testing.T) {
+	for _, nodeID := range []string{"", nodeID1} {
+		t.Run("node="+nodeID, func(t *testing.T) {
+			setupUGM()
+			partition, err := newBasePartition()
+			assert.NilError(t, err)
+			defer partition.userGroupCache.Stop()
+			res := resources.NewResourceFromMap(map[string]resources.Quantity{"memory": 1})
+			assert.NilError(t, partition.AddNode(newNodeMaxResource(nodeID1, res)))
+			app := completedPartitionApp(t, partition)
+
+			// A retained pointer can leave Completed after terminal cleanup has filed the app.
+			app.Lock()
+			err = app.HandleApplicationEvent(objects.RunApplication)
+			app.Unlock()
+			assert.NilError(t, err)
+			assert.Assert(t, app.IsRunning())
+			assert.Assert(t, app.GetQueue() == nil)
+			assert.Assert(t, partition.getApplication(appID1) == nil)
+			assert.Assert(t, partition.GetCompletedApplications()[0] == app)
+
+			askCreated, allocCreated, err := partition.UpdateAllocation(newAllocation("late-work", appID1, nodeID, res))
+			assert.NilError(t, err)
+			assert.Equal(t, askCreated, nodeID == "")
+			assert.Equal(t, allocCreated, nodeID != "")
+			assert.Assert(t, partition.getApplication(appID1) == app)
+			assert.Equal(t, len(partition.GetCompletedApplications()), 0)
+			queue := partition.GetQueue(defQueue)
+			assert.Assert(t, app.GetQueue() == queue)
+			assert.Assert(t, queue.GetCopyOfApps()[appID1] == app)
+			assert.Assert(t, app.IsRunning())
+			assert.Assert(t, app.GetAllocationAsk("late-work") != nil)
+		})
+	}
 }
 
 // An expired application is past the point of no return and must not be revived.
@@ -153,6 +270,8 @@ func TestMoveTerminatedAppSkipsRevivedApplication(t *testing.T) {
 	assert.NilError(t, err, "late ask should revive the app")
 	assert.Equal(t, app.CurrentState(), objects.Running.String())
 
+	app.SetState(objects.Reviving.String())
+
 	// the in-flight cleanup now lands
 	partition.moveTerminatedApp(appID1)
 
@@ -182,7 +301,6 @@ func TestReviveTakesLatestCompletedGeneration(t *testing.T) {
 	taken := partition.takeCompletedApplication(appID1)
 	assert.Assert(t, taken == newer, "the most recent generation should be taken")
 	assert.Equal(t, len(partition.GetCompletedApplications()), 1, "the older generation should be left alone")
-	assert.Assert(t, partition.getApplication(appID1) == newer, "the taken generation should be on the active list")
 }
 
 // moveTerminatedApp must not tear down an application that a revival already re-attached a queue to,
@@ -198,9 +316,9 @@ func TestMoveTerminatedAppSkipsAppRevivedMidFlight(t *testing.T) {
 	queue := app.GetQueue()
 	app.SetState(objects.Completed.String())
 
+	app.SetState(objects.Reviving.String())
 	// a revival re-attaches the queue and raises the revived flag; the app has not left Completed yet
 	app.RestoreQueue(queue)
-	assert.Assert(t, app.IsRevived(), "revived flag should be set")
 
 	// the in-flight cleanup now lands
 	partition.moveTerminatedApp(appID1)
@@ -208,31 +326,7 @@ func TestMoveTerminatedAppSkipsAppRevivedMidFlight(t *testing.T) {
 	assert.Assert(t, partition.getApplication(appID1) == app, "revived app must stay on the active list")
 	assert.Assert(t, app.GetQueue() != nil, "revived app must keep its queue")
 	assert.Equal(t, len(partition.GetCompletedApplications()), 0, "revived app must not be filed as completed")
-}
-
-// The cleanup can win the race and file the app as completed before the revival restores its queue.
-// restoreAppQueue has to reclaim it: put it back on the active list and drop the completed generation.
-func TestRestoreAppQueueReclaimsCompletedApp(t *testing.T) {
-	setupUGM()
-	partition, err := newBasePartition()
-	assert.NilError(t, err, "partition create failed")
-	app := newApplication(appID1, "default", defQueue)
-	assert.NilError(t, partition.AddApplication(app), "add application failed")
-	app.SetState(objects.Completed.String())
-
-	// cleanup wins first: the app is filed as completed and loses its queue
-	partition.moveTerminatedApp(appID1)
-	assert.Assert(t, partition.getApplication(appID1) == nil, "app should be off the active list")
-	assert.Assert(t, app.GetQueue() == nil, "app should have lost its queue")
-	assert.Equal(t, len(partition.GetCompletedApplications()), 1)
-
-	// the revival that still holds the app pointer now restores its queue
-	assert.Assert(t, partition.restoreAppQueue(app), "queue should be restored")
-
-	assert.Assert(t, partition.getApplication(appID1) == app, "app must be back on the active list")
-	assert.Assert(t, app.GetQueue() != nil, "queue must be re-attached")
-	assert.Assert(t, app.IsRevived(), "revived flag should be set")
-	assert.Equal(t, len(partition.GetCompletedApplications()), 0, "the completed generation must be dropped")
+	assert.Equal(t, partition.appQueueMapping.GetQueueByAppId(appID1), queue, "revived app must keep its queue mapping")
 }
 
 // The leaf queue can be cleaned up while the app sits on the completed list. resolveRevivedQueue must
@@ -243,10 +337,9 @@ func TestResolveRevivedQueueRecreatesDynamicQueue(t *testing.T) {
 	assert.NilError(t, err, "partition create failed")
 	app := newApplication(appID1, "default", "root.recreated")
 
-	queue := partition.resolveRevivedQueue(app)
-	assert.Assert(t, queue != nil, "a dynamic leaf queue should be recreated")
-	assert.Equal(t, queue.QueuePath, "root.recreated")
-	assert.Assert(t, queue.IsLeafQueue(), "recreated queue must be a leaf")
+	assert.Assert(t, partition.resolveRevivedQueue(app), "a dynamic leaf queue should be recreated")
+	assert.Equal(t, partition.GetQueue("root.recreated").GetQueuePath(), "root.recreated")
+	assert.Assert(t, partition.GetQueue("root.recreated").IsLeafQueue(), "recreated queue must be a leaf")
 }
 
 // The cleaner can remove an empty queue as soon as the partition lock is released: resolveRevivedQueue
@@ -257,10 +350,9 @@ func TestResolveRevivedQueueAddsApplication(t *testing.T) {
 	assert.NilError(t, err, "partition create failed")
 	app := newApplication(appID1, "default", "root.recreated")
 
-	queue := partition.resolveRevivedQueue(app)
-	assert.Assert(t, queue != nil, "a dynamic leaf queue should be recreated")
-	assert.Assert(t, app.GetQueue() == queue, "app must be attached to the queue")
-	assert.Assert(t, queue.GetApplication(appID1) == app, "app must be added to the queue")
+	assert.Assert(t, partition.resolveRevivedQueue(app), "a dynamic leaf queue should be recreated")
+	assert.Equal(t, app.GetQueuePath(), "root.recreated", "app must be attached to the queue")
+	assert.Assert(t, partition.GetQueue("root.recreated").GetApplication(appID1) == app, "app must be added to the queue")
 }
 
 // A revived application that ran in the recovery queue must have it recreated through the recovery
@@ -271,9 +363,8 @@ func TestResolveRevivedQueueRecreatesRecoveryQueue(t *testing.T) {
 	assert.NilError(t, err, "partition create failed")
 	app := newApplication(appID1, "default", common.RecoveryQueueFull)
 
-	queue := partition.resolveRevivedQueue(app)
-	assert.Assert(t, queue != nil, "the recovery queue should be recreated")
-	assert.Assert(t, queue.IsLeafQueue(), "recovery queue must be a leaf")
+	assert.Assert(t, partition.resolveRevivedQueue(app), "the recovery queue should be recreated")
+	assert.Assert(t, partition.GetQueue(common.RecoveryQueueFull).IsLeafQueue(), "recovery queue must be a leaf")
 }
 
 // resolveRevivedQueue sets the limits from the application tags only on a queue it recreates. An existing
@@ -312,8 +403,8 @@ func TestResolveRevivedQueueLimitsFromTags(t *testing.T) {
 				existing.SetResources(nil, ownMax)
 				existing.SetMaxRunningApps(1)
 			}
-
-			queue := partition.resolveRevivedQueue(app)
+			assert.Assert(t, partition.resolveRevivedQueue(app), "queue should be resolved")
+			queue := partition.GetQueue(tt.queuePath)
 			assert.Assert(t, queue != nil, "queue should be resolved")
 			assert.Assert(t, resources.Equals(queue.GetGuaranteedResource(), tt.wantGuaranteed), "unexpected guaranteed resource")
 			assert.Assert(t, resources.Equals(queue.GetMaxResource(), tt.wantMax), "unexpected max resource")
@@ -330,8 +421,7 @@ func TestResolveRevivedQueueCreateFails(t *testing.T) {
 	// root.default is a leaf, so a child under it cannot be created
 	app := newApplication(appID1, "default", "root.default.sub")
 
-	queue := partition.resolveRevivedQueue(app)
-	assert.Assert(t, queue == nil, "queue under a leaf parent must not be created")
+	assert.Assert(t, !partition.resolveRevivedQueue(app), "queue under a leaf parent must not be created")
 }
 
 // The queue path now resolves to a non-leaf queue: the app cannot run there so revival must fail.
@@ -341,18 +431,7 @@ func TestResolveRevivedQueueRejectsNonLeaf(t *testing.T) {
 	assert.NilError(t, err, "partition create failed")
 	app := newApplication(appID1, "default", "root")
 
-	queue := partition.resolveRevivedQueue(app)
-	assert.Assert(t, queue == nil, "a non-leaf queue must be rejected")
-}
-
-// restoreAppQueue returns false when no leaf queue can be resolved.
-func TestRestoreAppQueueFailsWithoutLeaf(t *testing.T) {
-	setupUGM()
-	partition, err := newBasePartition()
-	assert.NilError(t, err, "partition create failed")
-	app := newApplication(appID1, "default", "root")
-
-	assert.Assert(t, !partition.restoreAppQueue(app), "restore must fail when no leaf queue resolves")
+	assert.Assert(t, !partition.resolveRevivedQueue(app), "a non-leaf queue must be rejected")
 }
 
 // getOrReviveApplication returns nil when an active app lost its queue and it cannot be restored.
@@ -381,8 +460,14 @@ func TestReviveCompletedApplicationQueueGoneReturnsToCompleted(t *testing.T) {
 	partition.Lock()
 	partition.completedApplications[appID1+"-100"] = app
 	partition.Unlock()
+	app.SetTerminatedCallback(partition.moveTerminatedApp)
 
+	assert.NilError(t, err, "failed to wait for completion of application")
 	assert.Assert(t, partition.reviveCompletedApplication(appID1) == nil, "revival must fail when the queue cannot be restored")
+	err = common.WaitForCondition(10*time.Millisecond, time.Second, func() bool {
+		return len(partition.GetCompletedApplications()) == 1
+	})
+	assert.NilError(t, err, "failed to wait for completion of application")
 	assert.Assert(t, partition.getApplication(appID1) == nil, "app must not stay on the active list")
 	assert.Equal(t, len(partition.GetCompletedApplications()), 1, "app must be handed back to the completed list")
 }

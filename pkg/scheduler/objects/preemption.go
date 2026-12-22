@@ -20,7 +20,6 @@ package objects
 
 import (
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -74,6 +73,7 @@ type QueuePreemptionSnapshot struct {
 }
 
 // NewPreemptor creates a new preemptor. The preemptor itself is not thread safe, and assumes the application lock is held.
+// +checklocksread:application.RWMutex
 func NewPreemptor(application *Application, headRoom *resources.Resource, preemptionDelay time.Duration, ask *Allocation, iterator NodeIterator, nodesTried bool) *Preemptor {
 	return &Preemptor{
 		application:     application,
@@ -139,6 +139,7 @@ func (p *Preemptor) initQueueSnapshots() {
 
 // initWorkingState builds helper data structures required to compute a solution
 // returns the number of reservations released while preparing the data structures
+// +checklocks:p.application.RWMutex
 func (p *Preemptor) initWorkingState() int {
 	// return if we have already run
 	if p.nodeAvailableMap != nil {
@@ -171,7 +172,9 @@ func (p *Preemptor) initWorkingState() int {
 		isReserved := false
 		if node.IsReserved() && !node.isReservedForAllocation(p.ask.GetAllocationKey()) {
 			askPriority := p.ask.priority
-			released, remaining := p.application.cancelMatchingReservations(node.GetReservations(), func(res *reservation) bool {
+			// application lock is held by the caller of TryPreemption, the analysis does not
+			// follow facts into the iterator closure
+			released, remaining := p.application.cancelMatchingReservations(node.GetReservations(), func(res *reservation) bool { // +checklocksignore
 				if res.alloc.requiredNode != "" || res.alloc.HasTriggeredPreemption() {
 					return false
 				}
@@ -192,6 +195,18 @@ func (p *Preemptor) initWorkingState() int {
 		} else {
 			// track allocated and available resources
 			nodeAvailableMap[node.NodeID] = node.GetAvailableResource()
+			for _, alloc := range node.GetForeignAllocations() {
+				if alloc.GetPriority() >= p.ask.GetPriority() {
+					continue
+				}
+				if !alloc.IsPreemptable() || alloc.GetRequiredNode() != "" || alloc.IsPreempted() || alloc.IsReleased() {
+					continue
+				}
+				if !p.ask.GetAllocatedResource().MatchAny(alloc.GetAllocatedResource()) {
+					continue
+				}
+				allocationsByNode[node.NodeID] = append(allocationsByNode[node.NodeID], alloc)
+			}
 		}
 		return true
 	})
@@ -240,8 +255,6 @@ func (p *Preemptor) checkPreemptionQueueGuarantees() bool {
 // calculateVictimsByNode takes a list of potential victims for a node and builds a list ready for the RM to process.
 // Result is a list of allocations and the starting index to check for the initial preemption list.
 // If the resultType is nil, the node should not be considered for preemption.
-//
-//nolint:funlen
 func (p *Preemptor) calculateVictimsByNode(nodeAvailable *resources.Resource, potentialVictims []*Allocation) (int, []*Allocation) {
 	nodeCurrentAvailable := nodeAvailable.Clone()
 
@@ -254,56 +267,44 @@ func (p *Preemptor) calculateVictimsByNode(nodeAvailable *resources.Resource, po
 
 	allocationsByQueueSnap := p.duplicateQueueSnapshots()
 
-	// First pass: Check each task to see whether we are able to reduce our shortfall by preempting each
-	// task in turn, and filter out tasks which will cause their queue to drop below guaranteed capacity.
+	// First pass: Check each task to see whether preempting it frees any resource needed by the ask on the node,
+	// and filter out tasks which will cause their queue to drop below guaranteed capacity.
 	// If a task could be preempted without violating queue constraints, add it to either the 'head' list or the
-	// 'tail' list depending on whether the shortfall is reduced. If added to the 'head' list, adjust the node available
-	// capacity.
+	// 'tail' list depending on whether it frees a needed resource on the node. If added to the 'head' list, adjust
+	// the node available capacity and queue snapshot usage immediately; 'tail' tasks are deferred so 'head' gets first claim on headroom.
 	head := make([]*Allocation, 0)
 	tail := make([]*Allocation, 0)
+	index := -1
+	askResource := p.ask.GetAllocatedResource()
 	for _, victim := range potentialVictims {
-		// check to see if removing this task will keep queue above guaranteed amount; if not, skip to the next one
-		if qv, ok := p.queueByAlloc[victim.GetAllocationKey()]; ok {
-			if queueSnapshot, ok2 := allocationsByQueueSnap[qv.QueuePath]; ok2 {
-				remaining := queueSnapshot.GetRemainingGuaranteedResource()
-				queueSnapshot.RemoveAllocation(victim.GetAllocatedResource())
-				preemptableResource := queueSnapshot.GetPreemptableResource()
-
-				// Did removing this allocation still keep the victim queue over-allocated?
-				// At times, over-allocation happens because of resource types in usage but not defined as guaranteed.
-				// So, as an additional check, res types used by ask should be either -ve or zero in victim queue remaining guaranteed resource to confirm
-				// some relevant useful victim is there.
-				if resources.StrictlyGreaterThanOrEquals(preemptableResource, resources.Zero) &&
-					(remaining == nil || isVictimQueueOverGuaranteed(p.ask.GetAllocatedResource(), remaining)) {
-					// check to see if the shortfall on the node has changed
-					shortfall := resources.SubEliminateNegative(p.ask.GetAllocatedResource(), nodeCurrentAvailable)
-					newAvailable := resources.Add(nodeCurrentAvailable, victim.GetAllocatedResource())
-					newShortfall := resources.SubEliminateNegative(p.ask.GetAllocatedResource(), newAvailable)
-					if resources.EqualsOrEmpty(shortfall, newShortfall) {
-						// shortfall did not change, so task should only be considered as a last resort
-						queueSnapshot.AddAllocation(victim.GetAllocatedResource())
-						tail = append(tail, victim)
-					} else {
-						// shortfall was decreased, so we should keep this task on the main list and adjust usage
-						nodeCurrentAvailable.AddTo(victim.GetAllocatedResource())
-						head = append(head, victim)
-					}
-				} else {
-					// removing this allocation would have reduced queue below guaranteed limits, put it back
-					queueSnapshot.AddAllocation(victim.GetAllocatedResource())
-				}
+		var queueSnapshot *QueuePreemptionSnapshot
+		if !victim.IsForeign() {
+			var canPreempt bool
+			queueSnapshot, canPreempt = p.canPreemptVictim(allocationsByQueueSnap, victim, askResource)
+			if !canPreempt {
+				continue
 			}
 		}
+		victimResource := victim.GetAllocatedResource()
+		// check to see if the victim frees any resource still needed on the node
+		if helpsAskOnNode(askResource, nodeCurrentAvailable, victimResource) {
+			// victim frees a needed resource on the node, keep on main list and adjust usage
+			queueSnapshot.RemoveAllocation(victimResource)
+			nodeCurrentAvailable.AddTo(victimResource)
+			if nodeCurrentAvailable.FitIn(askResource) && index < 0 {
+				index = len(head)
+			}
+			head = append(head, victim)
+		} else {
+			// victim does not free any needed resource on the node, defer to tail as last resort
+			// until head has claimed needed headroom
+			tail = append(tail, victim)
+		}
 	}
-	// merge lists
-	head = append(head, tail...)
-	if len(head) == 0 {
+	// check to see if enough resources were freed by head to fit the ask (tail cannot help fit the ask)
+	if index < 0 {
 		return -1, nil
 	}
-
-	// clone again
-	nodeCurrentAvailable = nodeAvailable.Clone()
-	allocationsByQueueSnap = p.duplicateQueueSnapshots()
 
 	// get the current queue snapshot
 	_, ok2 := allocationsByQueueSnap[p.queuePath]
@@ -312,49 +313,41 @@ func (p *Preemptor) calculateVictimsByNode(nodeAvailable *resources.Resource, po
 		return -1, nil
 	}
 
-	// Second pass: The task ordering can no longer change. For each task, check that queue constraints would not be
-	// violated if the task were to be preempted. If so, discard the task. If the task can be preempted, adjust
-	// both the node available capacity and the queue headroom. Save the Index within the results of the first task
-	// which would reduce the shortfall to zero.
-	results := make([]*Allocation, 0)
-	index := -1
-	for _, victim := range head {
-		// check to see if removing this task will keep queue above guaranteed amount; if not, skip to the next one
-		if qv, ok := p.queueByAlloc[victim.GetAllocationKey()]; ok {
-			if queueSnapshot, ok2 := allocationsByQueueSnap[qv.QueuePath]; ok2 {
-				remaining := queueSnapshot.GetRemainingGuaranteedResource()
-				queueSnapshot.RemoveAllocation(victim.GetAllocatedResource())
-				preemptableResource := queueSnapshot.GetPreemptableResource()
-
-				// Did removing this allocation still keep the victim queue over-allocated?
-				// At times, over-allocation happens because of resource types in usage but not defined as guaranteed.
-				// So, as an additional check, res types used by ask should be either -ve or zero in victim queue remaining guaranteed resource to confirm
-				// some relevant useful victim is there.
-				// Similar checks could be added even on the ask or preemptor queue to prevent being over utilized.
-				if resources.StrictlyGreaterThanOrEquals(preemptableResource, resources.Zero) &&
-					(remaining == nil || isVictimQueueOverGuaranteed(p.ask.GetAllocatedResource(), remaining)) {
-					// removing task does not violate queue constraints, adjust queue and node
-					nodeCurrentAvailable.AddTo(victim.GetAllocatedResource())
-					// check if ask now fits and we haven't had this happen before
-					if nodeCurrentAvailable.FitIn(p.ask.GetAllocatedResource()) && index < 0 {
-						index = len(results)
-					}
-					// add victim to results
-					results = append(results, victim)
-				} else {
-					// add back resources
-					queueSnapshot.AddAllocation(victim.GetAllocatedResource())
-				}
+	// Filter tail against the remaining queue headroom after head so every prefix stays within guaranteed limits.
+	for _, victim := range tail {
+		if !victim.IsForeign() {
+			// check to see if removing this task will keep queue above guaranteed amount and help the ask; if not, skip to the next one
+			queueSnapshot, canPreempt := p.canPreemptVictim(allocationsByQueueSnap, victim, askResource)
+			if !canPreempt {
+				continue
 			}
+			queueSnapshot.RemoveAllocation(victim.GetAllocatedResource())
+		}
+		head = append(head, victim)
+	}
+
+	return index, head
+}
+
+func (p *Preemptor) canPreemptVictim(allocationsByQueueSnap map[string]*QueuePreemptionSnapshot, victim *Allocation, askResource *resources.Resource) (*QueuePreemptionSnapshot, bool) {
+	qv, ok := p.queueByAlloc[victim.GetAllocationKey()]
+	if !ok {
+		return nil, false
+	}
+	queueSnapshot, found := allocationsByQueueSnap[qv.QueuePath]
+	if !found {
+		return nil, false
+	}
+	return queueSnapshot, queueSnapshot.canPreemptAllocation(victim.GetAllocatedResource(), askResource)
+}
+
+func helpsAskOnNode(ask, nodeAvailable, victim *resources.Resource) bool {
+	for resType, askVal := range ask.Resources {
+		if askVal > resourceQuantity(nodeAvailable, resType) && resourceQuantity(victim, resType) > 0 {
+			return true
 		}
 	}
-
-	// check to see if enough resources were freed
-	if index < 0 {
-		return -1, nil
-	}
-
-	return index, results
+	return false
 }
 
 func (p *Preemptor) duplicateQueueSnapshots() map[string]*QueuePreemptionSnapshot {
@@ -569,6 +562,7 @@ func (p *Preemptor) tryNodes() (string, []*Allocation, bool) {
 	return "", nil, false
 }
 
+// +checklocks:p.application.RWMutex
 func (p *Preemptor) TryPreemption() (*AllocationResult, bool) {
 	// validate that sufficient capacity can be freed
 	if !p.checkPreemptionQueueGuarantees() {
@@ -584,7 +578,9 @@ func (p *Preemptor) TryPreemption() (*AllocationResult, bool) {
 	p.application.executeReservationReleasedCallback(released)
 
 	// try to find a node to schedule on and victims to preempt
-	nodeID, nodeVictims, ok := p.tryNodes()
+	// predicate evaluation fans out per node and waits for the plugin under the application lock: the
+	// in-process scheduling path, same as tryNode
+	nodeID, nodeVictims, ok := p.tryNodes() // +lockblockingignore
 	if !ok {
 		// no preemption possible
 		return nil, false
@@ -616,7 +612,9 @@ func (p *Preemptor) TryPreemption() (*AllocationResult, bool) {
 	for _, victim := range nodeVictims {
 		finalVictims = append(finalVictims, victim)
 		allocRes := victim.GetAllocatedResource()
-		totalVictimsResource.AddTo(allocRes)
+		if !victim.IsForeign() {
+			totalVictimsResource.AddTo(allocRes)
+		}
 		nodeVictimsResource.AddTo(allocRes)
 	}
 
@@ -635,7 +633,11 @@ func (p *Preemptor) TryPreemption() (*AllocationResult, bool) {
 		// check if victim contributes to any resource dimension that is still needed
 		allocRes := victim.GetAllocatedResource()
 		for k, needVal := range p.ask.GetAllocatedResource().Resources {
-			if totalVictimsResource.Resources[k] < needVal && allocRes.Resources[k] > 0 {
+			if allocRes.Resources[k] <= 0 {
+				continue
+			}
+			if (fitIn && totalVictimsResource.Resources[k] < needVal) ||
+				p.hasResourceShortfall(nodeID, k, needVal, nodeVictimsResource, totalVictimsResource) {
 				finalVictims = append(finalVictims, victim)
 				totalVictimsResource.AddTo(allocRes)
 				if victim.GetNodeID() == nodeID {
@@ -677,24 +679,26 @@ func (p *Preemptor) TryPreemption() (*AllocationResult, bool) {
 
 	// preempt the victims
 	for _, victim := range finalVictims {
-		if victimQueue := p.queue.GetQueueByAppID(victim.GetApplicationID()); victimQueue != nil {
-			victimQueue.IncPreemptingResource(victim.GetAllocatedResource())
-			log.Log(log.SchedPreemption).Info("Preempting task",
-				zap.String("askApplicationID", p.ask.applicationID),
-				zap.String("askAllocationKey", p.ask.allocationKey),
-				zap.String("victimQueue", p.queue.Name),
-				zap.String("victimApplicationID", victim.GetApplicationID()),
-				zap.String("victimAllocationKey", victim.GetAllocationKey()),
-				zap.Stringer("victimAllocatedResource", victim.GetAllocatedResource()),
-				zap.String("victimNodeID", victim.GetNodeID()),
-				zap.String("victimQueue", victimQueue.Name),
-			)
-			victim.SendPreemptedBySchedulerEvent(p.ask.allocationKey, p.ask.applicationID, p.application.queuePath)
-		} else {
-			log.Log(log.SchedPreemption).Warn("BUG: Queue not found for preemption victim",
-				zap.String("queue", p.queue.Name),
-				zap.String("victimApplicationID", victim.GetApplicationID()),
-				zap.String("victimAllocationKey", victim.GetAllocationKey()))
+		if !victim.IsForeign() {
+			if victimQueue := p.queue.GetQueueByAppID(victim.GetApplicationID()); victimQueue != nil {
+				victimQueue.IncPreemptingResource(victim.GetAllocatedResource())
+				log.Log(log.SchedPreemption).Info("Preempting task",
+					zap.String("askApplicationID", p.ask.applicationID),
+					zap.String("askAllocationKey", p.ask.allocationKey),
+					zap.String("victimQueue", p.queue.Name),
+					zap.String("victimApplicationID", victim.GetApplicationID()),
+					zap.String("victimAllocationKey", victim.GetAllocationKey()),
+					zap.Stringer("victimAllocatedResource", victim.GetAllocatedResource()),
+					zap.String("victimNodeID", victim.GetNodeID()),
+					zap.String("victimQueue", victimQueue.Name),
+				)
+				victim.SendPreemptedBySchedulerEvent(p.ask.allocationKey, p.ask.applicationID, p.application.queuePath)
+			} else {
+				log.Log(log.SchedPreemption).Warn("BUG: Queue not found for preemption victim",
+					zap.String("queue", p.queue.Name),
+					zap.String("victimApplicationID", victim.GetApplicationID()),
+					zap.String("victimAllocationKey", victim.GetAllocationKey()))
+			}
 		}
 	}
 
@@ -715,24 +719,31 @@ func (p *Preemptor) TryPreemption() (*AllocationResult, bool) {
 }
 
 func (p *Preemptor) hasPreemptionShortfall(nodeID string, nodeVictimsResource *resources.Resource, totalVictimsResource *resources.Resource) bool {
-	if totalVictimsResource.IsEmpty() {
+	if nodeVictimsResource.IsEmpty() && totalVictimsResource.IsEmpty() {
 		return true
 	}
 	for k, needVal := range p.ask.GetAllocatedResource().Resources {
-		// Node physical capacity check:
-		// Target node available capacity plus victims on this node must satisfy ask demand
-		nodeAvail := p.nodeAvailableMap[nodeID].Resources[k]
-		if nodeAvail+nodeVictimsResource.Resources[k] < needVal {
+		if p.hasResourceShortfall(nodeID, k, needVal, nodeVictimsResource, totalVictimsResource) {
 			return true
 		}
+	}
+	return false
+}
 
-		// Queue quota headroom check:
-		// Queue headroom plus total victims preempted across the cluster must satisfy ask demand
-		if p.headRoom != nil {
-			if queueAvail, ok := p.headRoom.Resources[k]; ok {
-				if queueAvail+totalVictimsResource.Resources[k] < needVal {
-					return true
-				}
+func (p *Preemptor) hasResourceShortfall(nodeID string, resType string, needVal resources.Quantity, nodeVictimsResource *resources.Resource, totalVictimsResource *resources.Resource) bool {
+	// Node physical capacity check:
+	// Target node available capacity plus victims on this node must satisfy ask demand
+	nodeAvail := p.nodeAvailableMap[nodeID].Resources[resType]
+	if nodeAvail+nodeVictimsResource.Resources[resType] < needVal {
+		return true
+	}
+
+	// Queue quota headroom check:
+	// Queue headroom plus total victims preempted across the cluster must satisfy ask demand
+	if p.headRoom != nil {
+		if queueAvail, ok := p.headRoom.Resources[resType]; ok {
+			if queueAvail+totalVictimsResource.Resources[resType] < needVal {
+				return true
 			}
 		}
 	}
@@ -766,6 +777,63 @@ func (qps *QueuePreemptionSnapshot) Duplicate(copy map[string]*QueuePreemptionSn
 	}
 	copy[qps.QueuePath] = snapshot
 	return snapshot
+}
+
+func (qps *QueuePreemptionSnapshot) canPreemptAllocation(victim, ask *resources.Resource) bool {
+	if qps == nil {
+		return false
+	}
+	reclaimable := make(map[string]struct{}, len(ask.Resources))
+	for resType, askVal := range ask.Resources {
+		if askVal > 0 && resourceQuantity(victim, resType) > 0 {
+			reclaimable[resType] = struct{}{}
+		}
+	}
+
+	// Exempt shared ancestors when the ask queue defines its own guaranteed quota,
+	// matching GetRemainingGuaranteedResource.
+	hasAskGuaranteed := qps.AskQueue != nil && !qps.AskQueue.GuaranteedResource.IsEmpty()
+	for q := qps; q != nil; q = q.Parent {
+		if hasAskGuaranteed && q.isAncestorOf(qps.AskQueue) {
+			continue
+		}
+		if !q.GuaranteedResource.IsEmpty() {
+			for resType, victimVal := range victim.Resources {
+				guaranteed, ok := q.GuaranteedResource.Resources[resType]
+				if !ok {
+					continue
+				}
+				used := q.usedQuantity(resType)
+				if used < guaranteed {
+					continue
+				}
+				preemptable := used - guaranteed
+				if victimVal > preemptable {
+					return false
+				}
+			}
+		}
+		for resType := range reclaimable {
+			if q.usedQuantity(resType) <= resourceQuantity(q.GuaranteedResource, resType) {
+				delete(reclaimable, resType)
+			}
+		}
+		if len(reclaimable) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (qps *QueuePreemptionSnapshot) usedQuantity(resType string) resources.Quantity {
+	return resourceQuantity(qps.AllocatedResource, resType) - resourceQuantity(qps.PreemptingResource, resType)
+}
+
+func resourceQuantity(res *resources.Resource, resType string) resources.Quantity {
+	if res == nil {
+		return 0
+	}
+	return res.Resources[resType]
 }
 
 func (qps *QueuePreemptionSnapshot) GetPreemptableResource() *resources.Resource {
@@ -807,6 +875,18 @@ func (qps *QueuePreemptionSnapshot) GetPreemptableResource() *resources.Resource
 	return resources.ComponentWiseMinOnlyExisting(preemptableResource, parentPreemptableResource)
 }
 
+func (qps *QueuePreemptionSnapshot) isAncestorOf(other *QueuePreemptionSnapshot) bool {
+	if qps == nil || other == nil {
+		return false
+	}
+	for cur := other.Parent; cur != nil; cur = cur.Parent {
+		if cur.QueuePath == qps.QueuePath {
+			return true
+		}
+	}
+	return false
+}
+
 func (qps *QueuePreemptionSnapshot) GetRemainingGuaranteedResource() *resources.Resource {
 	if qps == nil {
 		return nil
@@ -837,7 +917,7 @@ func (qps *QueuePreemptionSnapshot) GetRemainingGuaranteedResource() *resources.
 		askQueueUsed := qps.AskQueue.AllocatedResource.Clone()
 		askQueueUsed = resources.SubOnlyExisting(askQueueUsed, qps.AskQueue.PreemptingResource)
 		askQueueRemainingGuaranteed = resources.SubOnlyExisting(askQueueRemainingGuaranteed, askQueueUsed)
-		if !remainingGuaranteed.IsEmpty() && strings.HasPrefix(qps.AskQueue.QueuePath, qps.QueuePath) && !askQueueRemainingGuaranteed.IsEmpty() {
+		if !remainingGuaranteed.IsEmpty() && qps.isAncestorOf(qps.AskQueue) && !askQueueRemainingGuaranteed.IsEmpty() {
 			return nil
 		}
 	}
@@ -879,7 +959,7 @@ func (qps *QueuePreemptionSnapshot) RemoveAllocation(alloc *resources.Resource) 
 }
 
 // sortVictimsForPreemption sorts allocations on each node, preferring those that are not originating tasks for an
-// application, those that have opted-in to preemption, newest first, and finally the allocation key
+// application, those that have opted-in to preemption, lower priority, newest first, and finally the allocation key
 func sortVictimsForPreemption(allocationsByNode map[string][]*Allocation) {
 	for _, allocations := range allocationsByNode {
 		sort.SliceStable(allocations, func(i, j int) bool {
@@ -900,6 +980,11 @@ func sortVictimsForPreemption(allocationsByNode map[string][]*Allocation) {
 			}
 			if rightAsk.IsAllowPreemptSelf() && !leftAsk.IsAllowPreemptSelf() {
 				return false
+			}
+
+			// next sort by priority ascending
+			if leftAsk.GetPriority() != rightAsk.GetPriority() {
+				return leftAsk.GetPriority() < rightAsk.GetPriority()
 			}
 
 			// next sort by creation time descending

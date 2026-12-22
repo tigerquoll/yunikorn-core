@@ -45,6 +45,8 @@ const (
 	FailApplication
 	ExpireApplication
 	ResumeApplication
+	ReviveApplication
+	RollbackApplication
 )
 
 const (
@@ -52,7 +54,7 @@ const (
 )
 
 func (ae applicationEvent) String() string {
-	return [...]string{"runApplication", "rejectApplication", "completeApplication", "failApplication", "expireApplication", "resumeApplication"}[ae]
+	return [...]string{"runApplication", "rejectApplication", "completeApplication", "failApplication", "expireApplication", "resumeApplication", "reviveApplication", "rollbackApplication"}[ae]
 }
 
 // ----------------------------------
@@ -72,6 +74,7 @@ const (
 	Failed
 	Expired
 	Resuming
+	Reviving
 )
 
 var stateEvents = map[string]si.EventRecord_ChangeDetail{
@@ -85,10 +88,11 @@ var stateEvents = map[string]si.EventRecord_ChangeDetail{
 	Failed.String():     si.EventRecord_APP_FAILED,
 	Resuming.String():   si.EventRecord_APP_RESUMING,
 	Expired.String():    si.EventRecord_APP_EXPIRED,
+	Reviving.String():   si.EventRecord_APP_REVIVING,
 }
 
 func (as applicationState) String() string {
-	return [...]string{"New", "Accepted", "Running", "Rejected", "Completing", "Completed", "Failing", "Failed", "Expired", "Resuming"}[as]
+	return [...]string{"New", "Accepted", "Running", "Rejected", "Completing", "Completed", "Failing", "Failed", "Expired", "Resuming", "Reviving"}[as]
 }
 
 func eventDesc() fsm.Events {
@@ -103,7 +107,7 @@ func eventDesc() fsm.Events {
 			Dst:  Accepted.String(),
 		}, {
 			Name: RunApplication.String(),
-			Src:  []string{Accepted.String(), Running.String(), Completing.String()},
+			Src:  []string{Accepted.String(), Running.String(), Completing.String(), Reviving.String()},
 			Dst:  Running.String(),
 		}, {
 			// revival: the shim sent new work for an application the core had already completed
@@ -116,7 +120,7 @@ func eventDesc() fsm.Events {
 			Dst:  Completing.String(),
 		}, {
 			Name: CompleteApplication.String(),
-			Src:  []string{Completing.String()},
+			Src:  []string{Completing.String(), Reviving.String()},
 			Dst:  Completed.String(),
 		}, {
 			Name: FailApplication.String(),
@@ -131,9 +135,18 @@ func eventDesc() fsm.Events {
 			Src:  []string{New.String(), Accepted.String()},
 			Dst:  Resuming.String(),
 		}, {
+			Name: RollbackApplication.String(),
+			Src:  []string{Running.String()},
+			Dst:  Accepted.String(),
+		}, {
 			Name: ExpireApplication.String(),
 			Src:  []string{Completed.String(), Failed.String(), Rejected.String()},
 			Dst:  Expired.String(),
+		},
+		{
+			Name: ReviveApplication.String(),
+			Src:  []string{Completing.String(), Completed.String(), Running.String()},
+			Dst:  Reviving.String(),
 		},
 	}
 }
@@ -144,9 +157,25 @@ func eventDesc() fsm.Events {
 // that must be a string. If this precondition is not met, a runtime panic
 // will occur.
 //
+// The callbacks below all run while the application lock is held: the state machine is
+// only driven through HandleApplicationEvent and HandleApplicationEventWithInfo, which
+// require it. The analysis cannot see that, the application arrives as an interface value
+// in the event arguments and the dispatch happens inside the library, so each callback
+// states it, naming the application the way its own body recovers it.
+//
+// These are lock preconditions and not exemptions: every body below is analysed with the
+// application lock held, so everything in it is checked. A write to a guarded field of any
+// other object, a call that must not be entered with this lock held, and taking the lock
+// again are all reported.
+//
+// A guard only has an effect if it matches an assertion in the body, and one that matches
+// nothing is silent rather than an error, so changing how a callback recovers its
+// application means changing the annotation with it.
+//
 //nolint:funlen
 func callbacks() fsm.Callbacks {
 	return fsm.Callbacks{
+		// +checklocks:event.Args[0].(*Application).RWMutex
 		"enter_state": func(_ context.Context, event *fsm.Event) {
 			app := event.Args[0].(*Application) //nolint:errcheck
 			log.Log(log.SchedFSM).Info("Application state transition",
@@ -172,24 +201,33 @@ func callbacks() fsm.Callbacks {
 				app.appEvents.SendStateChangeEvent(app.ApplicationID, eventDetails, eventInfo)
 			}
 		},
+		// +checklocks:event.Args[0].(*Application).RWMutex
 		"leave_state": func(_ context.Context, event *fsm.Event) {
-			event.Args[0].(*Application).clearStateTimer() //nolint:errcheck
+			//nolint:errcheck
+			event.Args[0].(*Application).clearStateTimer()
 		},
+		// +checklocks:event.Args[0].(*Application).RWMutex
 		fmt.Sprintf("leave_%s", New.String()): func(_ context.Context, event *fsm.Event) {
 			app := event.Args[0].(*Application) //nolint:errcheck
 			// only updated queue metrics because scheduler metrics are increased only for submission count
 			metrics.GetQueueMetrics(app.queuePath).DecQueueApplicationsNew()
 		},
+		// +checklocks:event.Args[0].(*Application).RWMutex
 		fmt.Sprintf("enter_%s", Accepted.String()): func(_ context.Context, event *fsm.Event) {
 			app := event.Args[0].(*Application) //nolint:errcheck
 			metrics.GetQueueMetrics(app.queuePath).IncQueueApplicationsAccepted()
-			metrics.GetSchedulerMetrics().IncTotalApplicationsAccepted()
+			// a rollback returns an application that was already counted as accepted
+			if event.Event != RollbackApplication.String() {
+				metrics.GetSchedulerMetrics().IncTotalApplicationsAccepted()
+			}
 		},
+		// +checklocks:event.Args[0].(*Application).RWMutex
 		fmt.Sprintf("leave_%s", Accepted.String()): func(_ context.Context, event *fsm.Event) {
 			app := event.Args[0].(*Application) //nolint:errcheck
 			// only updated queue metrics because scheduler metrics are increased only for submission count
 			metrics.GetQueueMetrics(app.queuePath).DecQueueApplicationsAccepted()
 		},
+		// +checklocks:event.Args[0].(*Application).RWMutex
 		fmt.Sprintf("enter_%s", Rejected.String()): func(_ context.Context, event *fsm.Event) {
 			app := event.Args[0].(*Application) //nolint:errcheck
 			qm := metrics.GetQueueMetrics(app.queuePath)
@@ -201,9 +239,11 @@ func callbacks() fsm.Callbacks {
 			app.cleanupTrackedResource()
 			// No rejected message when use app.HandleApplicationEvent(RejectApplication)
 			if len(event.Args) == 2 {
-				app.rejectedMessage = event.Args[1].(string) //nolint:errcheck
+				//nolint:errcheck
+				app.rejectedMessage = event.Args[1].(string)
 			}
 		},
+		// +checklocks:event.Args[0].(*Application).RWMutex
 		fmt.Sprintf("enter_%s", Running.String()): func(_ context.Context, event *fsm.Event) {
 			if event.Src != Running.String() {
 				app := event.Args[0].(*Application) //nolint:errcheck
@@ -213,61 +253,70 @@ func callbacks() fsm.Callbacks {
 				metrics.GetSchedulerMetrics().IncTotalApplicationsRunning()
 			}
 		},
+		// +checklocks:event.Args[0].(*Application).RWMutex
 		fmt.Sprintf("leave_%s", Running.String()): func(_ context.Context, event *fsm.Event) {
 			if event.Dst != Running.String() {
 				app := event.Args[0].(*Application) //nolint:errcheck
+				// an application back in Accepted is still forming its gang and counted as running, like before it
+				// went Running: add it before the running count drops so that its slot is never free in between
+				if event.Dst == Accepted.String() {
+					app.queue.setAllocatingAccepted(app.ApplicationID)
+				}
 				app.queue.decRunningApps()
 				metrics.GetQueueMetrics(app.queuePath).DecQueueApplicationsRunning()
 				metrics.GetSchedulerMetrics().DecTotalApplicationsRunning()
 			}
 		},
+		// +checklocks:event.Args[0].(*Application).RWMutex
 		fmt.Sprintf("enter_%s", Resuming.String()): func(_ context.Context, event *fsm.Event) {
 			app := event.Args[0].(*Application) //nolint:errcheck
 			metrics.GetQueueMetrics(app.queuePath).IncQueueApplicationsResuming()
 			metrics.GetSchedulerMetrics().IncTotalApplicationsResuming()
 		},
+		// +checklocks:event.Args[0].(*Application).RWMutex
 		fmt.Sprintf("leave_%s", Resuming.String()): func(_ context.Context, event *fsm.Event) {
 			app := event.Args[0].(*Application) //nolint:errcheck
 			metrics.GetQueueMetrics(app.queuePath).DecQueueApplicationsResuming()
 			metrics.GetSchedulerMetrics().DecTotalApplicationsResuming()
 		},
+		// +checklocks:event.Args[0].(*Application).RWMutex
 		fmt.Sprintf("enter_%s", Failing.String()): func(_ context.Context, event *fsm.Event) {
 			app := event.Args[0].(*Application) //nolint:errcheck
 			metrics.GetQueueMetrics(app.queuePath).IncQueueApplicationsFailing()
 			metrics.GetSchedulerMetrics().IncTotalApplicationsFailing()
 		},
+		// +checklocks:event.Args[0].(*Application).RWMutex
 		fmt.Sprintf("leave_%s", Failing.String()): func(_ context.Context, event *fsm.Event) {
 			app := event.Args[0].(*Application) //nolint:errcheck
 			metrics.GetQueueMetrics(app.queuePath).DecQueueApplicationsFailing()
 			metrics.GetSchedulerMetrics().DecTotalApplicationsFailing()
 		},
+		// +checklocks:event.Args[0].(*Application).RWMutex
 		fmt.Sprintf("enter_%s", Completing.String()): func(_ context.Context, event *fsm.Event) {
 			app := event.Args[0].(*Application) //nolint:errcheck
 			app.setStateTimer(completingTimeout, app.stateMachine.Current(), CompleteApplication)
 			metrics.GetQueueMetrics(app.queuePath).IncQueueApplicationsCompleting()
 			metrics.GetSchedulerMetrics().IncTotalApplicationsCompleting()
 		},
+		// +checklocks:event.Args[0].(*Application).RWMutex
 		fmt.Sprintf("leave_%s", Completing.String()): func(_ context.Context, event *fsm.Event) {
 			app := event.Args[0].(*Application) //nolint:errcheck
 			metrics.GetQueueMetrics(app.queuePath).DecQueueApplicationsCompleting()
 			metrics.GetSchedulerMetrics().DecTotalApplicationsCompleting()
 		},
+		// +checklocks:event.Args[0].(*Application).RWMutex
 		fmt.Sprintf("enter_%s", Completed.String()): func(_ context.Context, event *fsm.Event) {
 			app := event.Args[0].(*Application) //nolint:errcheck
 			metrics.GetSchedulerMetrics().IncTotalApplicationsCompleted()
 			qm := metrics.GetQueueMetrics(app.queuePath)
 			qm.IncQueueApplicationsCompleted()
 			qm.IncQueueApplicationsCompletedTotal()
-			if app.revived.Load() {
-				app.revived.Store(false)
-				qm.DecQueueApplicationsRevived()
-				metrics.GetSchedulerMetrics().DecTotalApplicationsRevived()
-			}
 			app.setStateTimer(terminatedTimeout, app.stateMachine.Current(), ExpireApplication)
 			app.executeTerminatedCallback()
 			app.clearPlaceholderTimer()
 			app.cleanupAsks()
 		},
+		// +checklocks:event.Args[0].(*Application).RWMutex
 		fmt.Sprintf("leave_%s", Completed.String()): func(_ context.Context, event *fsm.Event) {
 			app := event.Args[0].(*Application) //nolint:errcheck
 			// Expired is still a terminal end state: only a revival back into the running
@@ -278,11 +327,8 @@ func callbacks() fsm.Callbacks {
 			qm := metrics.GetQueueMetrics(app.queuePath)
 			qm.DecQueueApplicationsCompleted()
 			metrics.GetSchedulerMetrics().DecTotalApplicationsCompleted()
-			app.revived.Store(true)
-			qm.IncQueueApplicationsRevived()
-			metrics.GetSchedulerMetrics().IncTotalApplicationsRevived()
-			app.restoreAfterCompletion()
 		},
+		// +checklocks:event.Args[0].(*Application).RWMutex
 		fmt.Sprintf("enter_%s", Failed.String()): func(_ context.Context, event *fsm.Event) {
 			app := event.Args[0].(*Application) //nolint:errcheck
 			metrics.GetSchedulerMetrics().IncTotalApplicationsFailed()
@@ -292,6 +338,21 @@ func callbacks() fsm.Callbacks {
 			app.setStateTimer(terminatedTimeout, app.stateMachine.Current(), ExpireApplication)
 			app.executeTerminatedCallback()
 			app.cleanupAsks()
+		},
+		// +checklocks:event.Args[0].(*Application).RWMutex
+		fmt.Sprintf("enter_%s", Reviving.String()): func(_ context.Context, event *fsm.Event) {
+			app := event.Args[0].(*Application) //nolint:errcheck
+			qm := metrics.GetQueueMetrics(app.queuePath)
+			qm.IncQueueApplicationsRevived()
+			metrics.GetSchedulerMetrics().IncTotalApplicationsRevived()
+		},
+		// +checklocks:event.Args[0].(*Application).RWMutex
+		fmt.Sprintf("leave_%s", Reviving.String()): func(_ context.Context, event *fsm.Event) {
+			app := event.Args[0].(*Application) //nolint:errcheck
+			qm := metrics.GetQueueMetrics(app.queuePath)
+			qm.DecQueueApplicationsRevived()
+			metrics.GetSchedulerMetrics().DecTotalApplicationsRevived()
+			app.restoreAfterCompletion()
 		},
 	}
 }

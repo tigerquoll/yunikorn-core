@@ -42,6 +42,7 @@ type eventRange struct {
 // If needed, we calculate the id of the event based on slice positions.
 //
 // Retrieving the records can be achieved with GetEventsFromID.
+// +checklocksguardedby:RWMutex
 type eventRingBuffer struct {
 	events       []*si.EventRecord
 	capacity     uint64 // capacity of the buffer
@@ -83,6 +84,7 @@ func (e *eventRingBuffer) GetRecentEvents(count uint64) []*si.EventRecord {
 	} else {
 		startID = lastID - count + 1
 	}
+	startID = max(startID, e.getLowestID())
 
 	history, _, _ := e.getEventsFromID(startID, count)
 	return history
@@ -101,6 +103,7 @@ func (e *eventRingBuffer) GetEventsFromID(id uint64, count uint64) ([]*si.EventR
 }
 
 // getEventsFromID unlocked version of GetEventsFromID
+// +checklocksread:e.RWMutex
 func (e *eventRingBuffer) getEventsFromID(id uint64, count uint64) ([]*si.EventRecord, uint64, uint64) {
 	lowest := e.getLowestID()
 
@@ -110,6 +113,7 @@ func (e *eventRingBuffer) getEventsFromID(id uint64, count uint64) ([]*si.EventR
 	}
 	// limit count to the capacity
 	count = min(count, e.capacity)
+	// pos < capacity and count <= capacity, capacity is capped at configs.MaxEventCapacity: no overflow
 	// possible wrap case full buffer and pos after or on the current head
 	if e.full && pos >= e.head {
 		// first range never passes the end of the slice
@@ -120,10 +124,9 @@ func (e *eventRingBuffer) getEventsFromID(id uint64, count uint64) ([]*si.EventR
 		}
 		// second range only if still events left to fetch
 		var r2 *eventRange
-		end = pos + count - e.capacity
-		if end > 0 {
+		if pos+count > e.capacity {
 			// never fetch pass the current head
-			end = min(end, e.head)
+			end = min(pos+count-e.capacity, e.head)
 			r2 = &eventRange{
 				start: 0,
 				end:   end,
@@ -149,6 +152,7 @@ func (e *eventRingBuffer) GetLastEventID() uint64 {
 }
 
 // unlocked version of GetLastEventID()
+// +checklocksread:e.RWMutex
 func (e *eventRingBuffer) getLastEventID() uint64 {
 	if e.id == 0 {
 		return 0
@@ -160,6 +164,7 @@ func (e *eventRingBuffer) getLastEventID() uint64 {
 // ranges if the buffer is full and the requested start position is behind the current head.
 // Example: a buffer of capacity 20 is wrapped, head is at 10, and we want events from position 15. This means
 // two ranges (15->20, 0->9).
+// +checklocksread:e.RWMutex
 func (e *eventRingBuffer) getEntriesFromRanges(r1, r2 *eventRange) []*si.EventRecord {
 	if r2 == nil {
 		dst := make([]*si.EventRecord, r1.end-r1.start)
@@ -178,6 +183,7 @@ func (e *eventRingBuffer) getEntriesFromRanges(r1, r2 *eventRange) []*si.EventRe
 // id2pos translates the unique event ID to an index in the event slice.
 // If the event is present, the position will be returned and the found flag will be true.
 // If the event ID is not present, the position returned is 0 and the flag is false.
+// +checklocksread:e.RWMutex
 func (e *eventRingBuffer) id2pos(id uint64) (uint64, bool) {
 	// id out of range?
 	if id < e.lowestId || id >= e.id {
@@ -191,6 +197,7 @@ func (e *eventRingBuffer) id2pos(id uint64) (uint64, bool) {
 }
 
 // getLowestID returns the current lowest available id in the buffer.
+// +checklocksread:e.RWMutex
 func (e *eventRingBuffer) getLowestID() uint64 {
 	return e.lowestId
 }
@@ -203,6 +210,7 @@ func newEventRingBuffer(capacity uint64) *eventRingBuffer {
 }
 
 // called from Resize(), this function updates the lowest event id available in the buffer
+// +checklocks:e.RWMutex
 func (e *eventRingBuffer) updateLowestID(beginSize, endSize uint64) {
 	// if buffer size is increasing, lowestId stays the same
 	if beginSize < endSize {
@@ -235,7 +243,6 @@ func (e *eventRingBuffer) Resize(newSize uint64) {
 
 	// Calculate the index from where to start copying (the oldest event)
 	startIndex := (e.head + e.capacity - numEventsToCopy) % e.capacity
-	endIndex := (startIndex + numEventsToCopy - 1) % e.capacity
 
 	prevLowestId := e.getLowestID()
 	e.updateLowestID(initialSize, newSize)
@@ -250,11 +257,14 @@ func (e *eventRingBuffer) Resize(newSize uint64) {
 	// Copy existing events to the new buffer
 	// We determine the range of elements to copy based on the relative positions of the head and tail in the circular buffer.
 	// If the tail is ahead of the head (wrap-around scenario), we copy in two steps to ensure the correct order.
-	if endIndex >= startIndex {
-		copy(newEvents, e.events[startIndex:endIndex+1])
-	} else {
-		copy(newEvents, e.events[startIndex:])
-		copy(newEvents[e.capacity-startIndex:], e.events[:endIndex+1])
+	if numEventsToCopy > 0 {
+		endIndex := (startIndex + numEventsToCopy - 1) % e.capacity
+		if endIndex >= startIndex {
+			copy(newEvents, e.events[startIndex:endIndex+1])
+		} else {
+			copy(newEvents, e.events[startIndex:])
+			copy(newEvents[e.capacity-startIndex:], e.events[:endIndex+1])
+		}
 	}
 
 	e.capacity = newSize

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2266,12 +2267,12 @@ func TestGetAllRequests(t *testing.T) {
 	assert.Equal(t, app.getAllRequestsInternal()[0], ask, "Unexpected request found in the app")
 }
 
-func TestGetQueueNameAfterUnsetQueue(t *testing.T) {
+func TestGetQueueNameAfterDetachQueueForCompletion(t *testing.T) {
 	app := newApplication(appID1, "default", "root.unknown")
 	assert.Equal(t, app.GetQueuePath(), "root.unknown")
 
 	// the queue is reset to nil but GetQueuePath should work well
-	app.UnSetQueue()
+	app.DetachQueueForCompletion()
 	assert.Assert(t, app.queue == nil)
 	assert.Equal(t, app.GetQueuePath(), "root.unknown")
 }
@@ -2281,14 +2282,8 @@ func TestFinishedTime(t *testing.T) {
 	assert.Assert(t, app.finishedTime.IsZero())
 	assert.Assert(t, app.FinishedTime().IsZero())
 
-	// Don't need sleep here, anytime finished, we will set finishedTime for now
-	app.UnSetQueue()
-	assert.Assert(t, !app.finishedTime.IsZero())
-	assert.Assert(t, !app.FinishedTime().IsZero())
-
-	// when app is rejected, finishedTime is rejectedTime
-	app1 := newApplication(appID1, "default", "root.unknown")
-	app1.SetState(Rejected.String())
+	app.SetState(Completed.String())
+	app.DetachQueueForCompletion()
 	assert.Assert(t, !app.finishedTime.IsZero())
 	assert.Assert(t, !app.FinishedTime().IsZero())
 }
@@ -2345,6 +2340,53 @@ func TestCanReplace(t *testing.T) {
 			assert.Equal(t, tt.want, app.canReplace(tt.ask), "unexpected replacement")
 		})
 	}
+}
+
+// Removing a pending placeholder must count it as timed out so the real ask is not stuck waiting
+// for a replacement that can never happen (YUNIKORN-3668).
+func TestRemovePendingPlaceholderAskUnblocksRealAsk(t *testing.T) {
+	setupUGM()
+
+	rootQ, err := createRootQueue(map[string]string{"first": "5"})
+	assert.NilError(t, err)
+	childQ, err := createManagedQueue(rootQ, "child", false, map[string]string{"first": "5"})
+	assert.NilError(t, err)
+
+	app := newApplication(appID1, "default", "root.child")
+	app.SetQueue(childQ)
+	app.gangSchedulingStyle = Soft
+	childQ.applications[appID1] = app
+
+	res := resources.NewResourceFromMap(map[string]resources.Quantity{"first": 5})
+	phAsk := newAllocationAskTG("ph-ask", appID1, tg1, res)
+	err = app.AddAllocationAsk(phAsk)
+	assert.NilError(t, err, "placeholder ask should have been added")
+	assertPlaceholderData(t, app, tg1, 1, 0, 0, res)
+	assert.Assert(t, app.canReplace(newAllocationAskAll("real-probe", appID1, tg1, res, false, 0)),
+		"real ask should wait for a pending placeholder that is still tracked")
+
+	assert.Equal(t, 0, app.RemoveAllocationAsk("ph-ask"), "pending placeholder had no reservation")
+	assertPlaceholderData(t, app, tg1, 1, 1, 0, res)
+	assert.Assert(t, app.IsCompleting(), "removing the last pending ask with nothing allocated should complete the app")
+
+	realAsk := newAllocationAskAll("real-ask", appID1, tg1, res, false, 0)
+	err = app.AddAllocationAsk(realAsk)
+	assert.NilError(t, err, "real ask should revive the application")
+	assert.Assert(t, app.IsRunning() || app.IsAccepted(), "app should leave Completing after the real ask is added")
+	assert.Assert(t, !app.canReplace(realAsk),
+		"real ask must not wait for a placeholder that was never allocated")
+
+	node := newNode(nodeID1, map[string]resources.Quantity{"first": 5})
+	nodeMap := map[string]*Node{nodeID1: node}
+	iterator := getNodeIteratorFn(node)
+	getNode := func(nodeID string) *Node {
+		return nodeMap[nodeID]
+	}
+	preemptionAttemptsRemaining := 0
+	result := app.tryAllocate(node.GetAvailableResource(), true, 30*time.Second, &preemptionAttemptsRemaining, iterator, iterator, getNode)
+	assert.Assert(t, result != nil, "real ask should allocate after the pending placeholder was released")
+	assert.Equal(t, "real-ask", result.Request.GetAllocationKey())
+	assert.Equal(t, nodeID1, result.NodeID)
 }
 
 func TestTryRequiredNode(t *testing.T) {
@@ -3952,7 +3994,8 @@ func TestTryReservedAllocateMaxTime(t *testing.T) {
 func TestTryReservedAllocateDetachedQueue(t *testing.T) {
 	app, ask, node := newReservationTestSetup(t, "")
 	assert.Equal(t, app.UnReserve(node, ask), 1, "reservation should have been removed")
-	app.UnSetQueue()
+	app.SetState(Completed.String())
+	app.DetachQueueForCompletion()
 
 	result := app.tryReservedAllocate(resources.NewResourceFromMap(map[string]resources.Quantity{"first": 100}), getNodeIteratorFn(node))
 	assert.Assert(t, result == nil, "nothing to allocate without a reservation")
@@ -5148,7 +5191,7 @@ func TestRollbackAllocationFromAccepted(t *testing.T) {
 	// Execute rollback.
 	returned, err := app.RollbackAllocation(aKey)
 	assert.NilError(t, err, "rollback should succeed from Accepted state")
-	assert.Assert(t, resources.Equals(returned, res), "returned resource should match allocation resource, got %v", returned)
+	assert.Equal(t, returned, ask, "rollback should return the rolled back allocation")
 
 	// Allocation is removed from the map.
 	assert.Assert(t, app.allocations[aKey] == nil, "allocation should have been removed from map")
@@ -5200,7 +5243,7 @@ func TestRollbackAllocationFromRunning(t *testing.T) {
 	// Execute rollback.
 	returned, err := app.RollbackAllocation(aKey)
 	assert.NilError(t, err, "rollback should succeed from Running state")
-	assert.Assert(t, resources.Equals(returned, res), "returned resource should match allocation resource, got %v", returned)
+	assert.Equal(t, returned, ask, "rollback should return the rolled back allocation")
 
 	// Allocation is removed.
 	assert.Assert(t, app.allocations[aKey] == nil, "allocation should have been removed from map")
@@ -5259,7 +5302,7 @@ func TestRollbackAllocationPartial(t *testing.T) {
 	// Roll back only the first allocation.
 	returned, err := app.RollbackAllocation(aKey)
 	assert.NilError(t, err, "partial rollback should succeed")
-	assert.Assert(t, resources.Equals(returned, res), "returned resource should equal res, got %v", returned)
+	assert.Equal(t, returned, ask1, "rollback should return the rolled back allocation")
 
 	// Second allocation is untouched.
 	assert.Assert(t, app.allocations[aKey2] != nil, "second allocation should still exist")
@@ -5273,6 +5316,150 @@ func TestRollbackAllocationPartial(t *testing.T) {
 
 	// App remains Running because the second allocation is still active.
 	assert.Assert(t, app.IsRunning(), "app should remain Running after partial rollback")
+}
+
+// TestRollbackAllocationPlaceholder verifies that a placeholder rollback reverts the placeholder tracking and peak,
+// moves the application back to Accepted, and keeps the placeholder timer running.
+func TestRollbackAllocationPlaceholder(t *testing.T) {
+	setupUGM()
+	queue, err := createRootQueue(nil)
+	assert.NilError(t, err, "queue create failed")
+	res := resources.NewResourceFromMap(map[string]resources.Quantity{"first": 5})
+	app := newApplicationTG(appID1, "default", "root.unknown", resources.Multiply(res, 2))
+	app.queue = queue
+
+	allocateAndAdd(t, app, newAllocationAskTG(aKey, appID1, tg1, res))
+	allocateAndAdd(t, app, newAllocationAskTG(aKey2, appID1, tg1, res))
+	assert.Assert(t, app.IsRunning(), "app should be in Running state once all placeholders are allocated")
+	assert.Assert(t, app.getPlaceholderTimer() != nil, "placeholder timer should be started by the placeholder allocation")
+	assertUserGroupResource(t, getTestUserGroup(), resources.Multiply(res, 2))
+
+	returned, err := app.RollbackAllocation(aKey)
+	assert.NilError(t, err, "rollback should succeed")
+	assert.Assert(t, returned.IsPlaceholder(), "returned allocation should be the placeholder")
+	assert.Assert(t, app.IsAccepted(), "app should move back to Accepted state, got state %s", app.CurrentState())
+	assert.Assert(t, resources.Equals(app.GetPlaceholderResource(), res), "placeholder resource should only include the remaining placeholder, got %v", app.GetPlaceholderResource())
+	assert.Assert(t, resources.Equals(app.GetMaxAllocatedResource(), res), "peak should not include the rolled back placeholder, got %v", app.GetMaxAllocatedResource())
+	assert.Assert(t, app.getPlaceholderTimer() != nil, "placeholder timer should keep running while a placeholder is allocated")
+	assert.Assert(t, app.HasPlaceholderAllocation(), "app should still report a placeholder allocation")
+
+	_, err = app.RollbackAllocation(aKey2)
+	assert.NilError(t, err, "rollback of the last placeholder should succeed")
+	assert.Assert(t, app.IsAccepted(), "app should remain in Accepted state, got state %s", app.CurrentState())
+	assert.Assert(t, resources.IsZero(app.GetPlaceholderResource()), "placeholder resource should be zero after rollback, got %v", app.GetPlaceholderResource())
+	assert.Assert(t, resources.IsZero(app.GetMaxAllocatedResource()), "peak should be zero after rollback, got %v", app.GetMaxAllocatedResource())
+	assert.Assert(t, app.getPlaceholderTimer() != nil, "placeholder timer should keep running after the last placeholder is rolled back")
+	assert.Assert(t, !app.HasPlaceholderAllocation(), "app should not report a placeholder allocation after rollback")
+	assert.Assert(t, resources.IsZero(app.GetAllocatedResource()), "allocated resource should be zero after rollback, got %v", app.GetAllocatedResource())
+	assert.Assert(t, resources.Equals(app.GetPendingResource(), resources.Multiply(res, 2)), "pending resource should be restored after rollback, got %v", app.GetPendingResource())
+	assertUserGroupResource(t, getTestUserGroup(), nil)
+}
+
+// TestRollbackAllocationPlaceholderWithRealAllocation verifies that a placeholder rollback leaves the state and the
+// peak of an application with a real allocation alone.
+func TestRollbackAllocationPlaceholderWithRealAllocation(t *testing.T) {
+	setupUGM()
+	queue, err := createRootQueue(nil)
+	assert.NilError(t, err, "queue create failed")
+	res := resources.NewResourceFromMap(map[string]resources.Quantity{"first": 5})
+	app := newApplicationTG(appID1, "default", "root.unknown", resources.Multiply(res, 2))
+	app.queue = queue
+
+	allocateAndAdd(t, app, newAllocationAsk(aKey3, appID1, res))
+	allocateAndAdd(t, app, newAllocationAskTG(aKey, appID1, tg1, res))
+	assert.Assert(t, app.IsRunning(), "app should be in Running state with a real allocation")
+
+	_, err = app.RollbackAllocation(aKey)
+	assert.NilError(t, err, "rollback should succeed")
+	assert.Assert(t, app.IsRunning(), "app should remain in Running state, got state %s", app.CurrentState())
+	assert.Assert(t, resources.Equals(app.GetMaxAllocatedResource(), res), "peak should be unchanged, got %v", app.GetMaxAllocatedResource())
+}
+
+// TestRollbackAllocationPlaceholderRunningSlot verifies that an application moved back to Accepted keeps its running
+// application slot in the queue, also when no placeholder is left.
+func TestRollbackAllocationPlaceholderRunningSlot(t *testing.T) {
+	res := resources.NewResourceFromMap(map[string]resources.Quantity{"first": 5})
+	tests := []struct {
+		name         string
+		placeholders int
+	}{
+		{"placeholder left", 2},
+		{"no placeholder left", 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setupUGM()
+			queue, err := createRootQueue(nil)
+			assert.NilError(t, err, "queue create failed")
+			queue.maxRunningApps = 1
+			app := newApplicationTG(appID1, "default", "root.unknown", resources.Multiply(res, int64(tt.placeholders)))
+			app.queue = queue
+			keys := []string{aKey, aKey2}[:tt.placeholders]
+			for _, key := range keys {
+				allocateAndAdd(t, app, newAllocationAskTG(key, appID1, tg1, res))
+			}
+			assert.Assert(t, app.IsRunning(), "app should be in Running state once all placeholders are allocated")
+			assert.Assert(t, !queue.canRunApp(appID2), "running app should take the only slot")
+
+			_, err = app.RollbackAllocation(keys[len(keys)-1])
+			assert.NilError(t, err, "rollback should succeed")
+			assert.Assert(t, app.IsAccepted(), "app should move back to Accepted state, got state %s", app.CurrentState())
+			assert.Assert(t, !queue.canRunApp(appID2), "another application should not get the slot")
+		})
+	}
+}
+
+// TestTimeoutPlaceholderAfterRollback verifies that a gang that is incomplete again after a rollback times out as
+// an incomplete gang.
+func TestTimeoutPlaceholderAfterRollback(t *testing.T) {
+	setupUGM()
+	queue, err := createRootQueue(nil)
+	assert.NilError(t, err, "queue create failed")
+	res := resources.NewResourceFromMap(map[string]resources.Quantity{"first": 5})
+	app := newApplicationTG(appID1, "default", "root.unknown", resources.Multiply(res, 2))
+	app.queue = queue
+	allocateAndAdd(t, app, newAllocationAskTG(aKey, appID1, tg1, res))
+	allocateAndAdd(t, app, newAllocationAskTG(aKey2, appID1, tg1, res))
+	_, err = app.RollbackAllocation(aKey2)
+	assert.NilError(t, err, "rollback should succeed")
+
+	app.timeoutPlaceholderProcessing()
+	assert.Assert(t, app.IsResuming(), "soft gang should resume on timeout, got state %s", app.CurrentState())
+	assert.Equal(t, len(app.getAllRequestsInternal()), 0, "placeholder asks should be removed on timeout")
+}
+
+// TestTimeoutPlaceholderNoneAllocated verifies that a timeout after the last placeholder was rolled back moves the
+// application on, as there is no placeholder release to confirm, and that a failed application leaves the user tracker.
+func TestTimeoutPlaceholderNoneAllocated(t *testing.T) {
+	res := resources.NewResourceFromMap(map[string]resources.Quantity{"first": 5})
+	tests := []struct {
+		style    string
+		expected string
+		tracked  bool
+	}{
+		{Soft, Accepted.String(), true},
+		{Hard, Failed.String(), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.style, func(t *testing.T) {
+			setupUGM()
+			queue, err := createRootQueue(nil)
+			assert.NilError(t, err, "queue create failed")
+			app := newApplicationTG(appID1, "default", "root.unknown", res)
+			app.queue = queue
+			app.gangSchedulingStyle = tt.style
+			allocateAndAdd(t, app, newAllocationAskTG(aKey, appID1, tg1, res))
+			_, err = app.RollbackAllocation(aKey)
+			assert.NilError(t, err, "rollback should succeed")
+
+			app.timeoutPlaceholderProcessing()
+			assert.Equal(t, app.CurrentState(), tt.expected, "unexpected state after the placeholder timeout")
+			assert.Equal(t, len(app.getAllRequestsInternal()), 0, "placeholder asks should be removed on timeout")
+			tracker := ugm.GetUserManager().GetUserTracker(getTestUserGroup().User)
+			tracked := tracker != nil && slices.Contains(tracker.GetResourceUsageDAOInfo().Queues.RunningApplications, appID1)
+			assert.Equal(t, tracked, tt.tracked, "unexpected user tracking of the application after the placeholder timeout")
+		})
+	}
 }
 
 func TestApplicationBackoff(t *testing.T) {

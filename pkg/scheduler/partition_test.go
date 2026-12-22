@@ -300,10 +300,50 @@ func TestRemoveNodeWithAllocations(t *testing.T) {
 	assert.Equal(t, 1, len(released), "node did not release correct allocation")
 	assert.Equal(t, 0, len(confirmed), "node did not confirm correct allocation")
 	assert.Equal(t, released[0].GetAllocationKey(), allocAllocationKey, "allocationKey returned by release not the same as on allocation")
+	assert.Assert(t, app.GetAllocationAsk(allocAllocationKey) != nil, "ask should be kept to unwind an allocation in progress")
 	// zero resource should be pruned
 	assertLimits(t, getTestUserGroup(), nil)
 
 	assert.NilError(t, err, "the event should have been processed")
+
+	// add the node back with the allocation of the pod that survived the node removal
+	node = newNodeMaxResource(nodeID1, nodeRes)
+	err = partition.AddNode(node)
+	assert.NilError(t, err, "add node to partition should not have failed")
+	_, allocCreated, err = partition.UpdateAllocation(newAllocation(allocAllocationKey, appID1, nodeID1, appRes))
+	assert.NilError(t, err)
+	assert.Check(t, allocCreated, "allocation was not added back")
+	assert.Assert(t, node.GetAllocation(allocAllocationKey) != nil, "allocation was not added back to the node")
+	assertLimits(t, getTestUserGroup(), appRes)
+}
+
+// test with the node removed after tryNode() placed the ask but before allocate() confirmed it
+func TestRemoveNodeWithAllocationInProgress(t *testing.T) {
+	setupUGM()
+	partition, err := newBasePartition()
+	assert.NilError(t, err, "partition create failed")
+	defer partition.userGroupCache.Stop()
+
+	defer metrics.GetSchedulerMetrics().Reset()
+	defer metrics.GetQueueMetrics(defQueue).Reset()
+
+	app := newApplication(appID1, "default", defQueue)
+	err = partition.AddApplication(app)
+	assert.NilError(t, err, "add application to partition shouldn't have failed")
+	setupNode(t, nodeID1, partition, resources.NewResourceFromMap(map[string]resources.Quantity{"vcore": 10000}))
+	appRes := resources.NewResourceFromMap(map[string]resources.Quantity{"vcore": 1000})
+	err = app.AddAllocationAsk(newAllocationAsk(allocKey, appID1, appRes))
+	assert.NilError(t, err, "ask should have been added to the app")
+
+	// go directly to the root queue, the partition would confirm the allocation before the node is removed
+	result := partition.root.TryAllocate(partition.GetNodeIterator, partition.GetFullNodeIterator, partition.GetNode, partition.IsPreemptionEnabled())
+	assert.Assert(t, result != nil && result.Request != nil, "ask wasn't placed on the node")
+	assert.Assert(t, resources.IsZero(app.GetPendingResource()), "placed ask should not be pending")
+
+	// the allocation never reached shim, allocate() must put the ask back to pending to reschedule it
+	partition.removeNode(nodeID1)
+	assert.Assert(t, partition.allocate(result) == nil, "allocation on a removed node shouldn't be confirmed")
+	assert.Assert(t, resources.Equals(app.GetPendingResource(), appRes), "ask wasn't put back to pending")
 }
 
 // test with a replacement of a placeholder: placeholder and real on the same node that gets removed
@@ -1021,6 +1061,13 @@ func TestAddAppForcedWithPlacement(t *testing.T) {
 				Parent:    true,
 				SubmitACL: "*",
 				Queues:    nil,
+				ChildTemplate: configs.ChildTemplate{
+					MaxApplications: 2,
+					Resources: configs.Resources{
+						Max:        map[string]string{"vcore": "1"},
+						Guaranteed: map[string]string{"vcore": "500m"},
+					},
+				},
 			},
 		},
 		PlacementRules: []configs.PlacementRule{
@@ -1042,6 +1089,12 @@ func TestAddAppForcedWithPlacement(t *testing.T) {
 	err = partition.AddApplication(app)
 	assert.NilError(t, err, "failed to add app to tagged queue")
 	assert.Equal(t, "root.test", app.GetQueuePath(), "app assigned to wrong queue")
+	// a dynamic leaf gets the child template of root
+	templateMax := resources.NewResourceFromMap(map[string]resources.Quantity{"vcore": 1000})
+	templateGuaranteed := resources.NewResourceFromMap(map[string]resources.Quantity{"vcore": 500})
+	assert.Assert(t, resources.Equals(templateMax, app.GetQueue().GetMaxQueueSet()), "dynamic queue should have the template max")
+	assert.Assert(t, resources.Equals(templateGuaranteed, app.GetQueue().GetGuaranteedResource()), "dynamic queue should have the template guaranteed")
+	assert.Equal(t, uint64(2), app.GetQueue().GetMaxApps(), "dynamic queue should have the template max applications")
 
 	// add a second app without a tag rule
 	app2 := newApplicationTags(appID2, "default", "root.untagged", map[string]string{})
@@ -1055,6 +1108,11 @@ func TestAddAppForcedWithPlacement(t *testing.T) {
 	err = partition.AddApplication(app2)
 	assert.NilError(t, err, "failed to add app2 to tagged queue")
 	assert.Equal(t, common.RecoveryQueueFull, app2.GetQueuePath(), "app2 assigned to wrong queue")
+	// the recovery queue has no quota: the child template of root must not be applied
+	recoveryQueue := app2.GetQueue()
+	assert.Assert(t, recoveryQueue.GetMaxQueueSet() == nil, "recovery queue should not have a max resource")
+	assert.Assert(t, recoveryQueue.GetGuaranteedResource() == nil, "recovery queue should not have a guaranteed resource")
+	assert.Equal(t, uint64(0), recoveryQueue.GetMaxApps(), "recovery queue should not have max applications")
 
 	// add a third app, but with the recovery queue tagged
 	app3 := newApplicationTags(appID3, "default", common.RecoveryQueueFull, map[string]string{siCommon.AppTagCreateForce: "true"})
@@ -1359,6 +1417,174 @@ func TestCreateDeepQueueConfig(t *testing.T) {
 	assert.Equal(t, "root.level1.level2.level3.level4.level5", queue.GetQueuePath(), "root.level1.level2.level3.level4.level5 queue not found in partition")
 }
 
+func rootCaseConfig(t *testing.T, rootName string) configs.PartitionConfig {
+	t.Helper()
+	data := `
+partitions:
+  - name: default
+    queues:
+      - name: ` + rootName + `
+        parent: true
+        submitacl: "*"
+        queues:
+          - name: child
+`
+	conf, err := configs.ParseAndValidateConfig([]byte(data))
+	assert.NilError(t, err, "config with root name %s should validate", rootName)
+	return conf.Partitions[0]
+}
+
+func TestNewPartitionRootQueueCase(t *testing.T) {
+	for _, rootName := range []string{"Root", "ROOT"} {
+		t.Run(rootName, func(t *testing.T) {
+			partition, err := newPartitionContext(rootCaseConfig(t, rootName), "test", &ClusterContext{}, false)
+			assert.NilError(t, err, "partition create should not have failed")
+			defer partition.userGroupCache.Stop()
+			assert.Equal(t, partition.root.QueuePath, "root", "partition root queue path not as expected")
+		})
+	}
+}
+
+func TestUpdatePartitionRootQueueCase(t *testing.T) {
+	partition, err := newPartitionContext(rootCaseConfig(t, "root"), "test", &ClusterContext{}, false)
+	assert.NilError(t, err, "partition create failed")
+	defer partition.userGroupCache.Stop()
+
+	err = partition.updatePartitionDetails(rootCaseConfig(t, "ROOT"))
+	assert.NilError(t, err, "partition update should not have failed")
+	assert.Assert(t, partition.GetQueue("root") != nil, "root queue not found after update")
+	assert.Assert(t, partition.GetQueue("root.child") != nil, "child queue not found after update")
+}
+
+func TestPartitionRootQueueCaseLimits(t *testing.T) {
+	user := security.UserGroup{User: "user1"}
+	limited := func(rootName string) configs.PartitionConfig {
+		conf := rootCaseConfig(t, rootName)
+		conf.Queues[0].Limits = []configs.Limit{{
+			Limit:        "root limit",
+			Users:        []string{"user1"},
+			MaxResources: map[string]string{"memory": "10"},
+		}}
+		return conf
+	}
+	expected := resources.NewResourceFromMap(map[string]resources.Quantity{"memory": 10})
+
+	setupUGM()
+	defer setupUGM()
+	partition, err := newPartitionContext(limited("ROOT"), "test", &ClusterContext{}, false)
+	assert.NilError(t, err, "partition create failed")
+	defer partition.userGroupCache.Stop()
+	headroom := ugm.GetUserManager().Headroom("root", "app-1", user)
+	assert.Assert(t, resources.Equals(headroom, expected), "limit not applied to root after create: %v", headroom)
+
+	err = partition.updatePartitionDetails(limited("ROOT"))
+	assert.NilError(t, err, "partition update with limit failed")
+	headroom = ugm.GetUserManager().Headroom("root", "app-1", user)
+	assert.Assert(t, resources.Equals(headroom, expected), "limit not kept on reload: %v", headroom)
+
+	// a reload that drops the limit must clear it
+	err = partition.updatePartitionDetails(rootCaseConfig(t, "ROOT"))
+	assert.NilError(t, err, "partition update failed")
+	headroom = ugm.GetUserManager().Headroom("root", "app-1", user)
+	assert.Assert(t, resources.IsZero(headroom), "limit not cleared on reload: %v", headroom)
+}
+
+// queueCaseConfig returns a config with queue names that contain upper case letters, with or without limits.
+func queueCaseConfig(t *testing.T, withLimits bool) configs.PartitionConfig {
+	t.Helper()
+	userLimits := ""
+	groupLimits := ""
+	if withLimits {
+		userLimits = `
+            limits:
+              - limit: named user
+                users: [user1]
+                maxresources: {memory: 10}
+              - limit: any user
+                users: ["*"]
+                maxresources: {memory: 20}
+                maxapplications: 1`
+		groupLimits = `
+            limits:
+              - limit: named group
+                groups: [group1]
+                maxresources: {memory: 30}
+              - limit: any group
+                groups: ["*"]
+                maxresources: {memory: 40}`
+	}
+	data := `
+partitions:
+  - name: default
+    queues:
+      - name: root
+        parent: true
+        submitacl: "*"
+        queues:
+          - name: Users` + userLimits + `
+          - name: Groups
+            parent: true` + groupLimits + `
+`
+	conf, err := configs.ParseAndValidateConfig([]byte(data))
+	assert.NilError(t, err, "config with upper case queue names should validate")
+	return conf.Partitions[0]
+}
+
+// TestPartitionQueueNameCaseLimits verifies that the limits on queues with upper case letters in the config apply to
+// the queues the scheduler creates, which have lower case names, and to the dynamic queues below them.
+func TestPartitionQueueNameCaseLimits(t *testing.T) {
+	setupUGM()
+	defer setupUGM()
+	partition, err := newPartitionContext(queueCaseConfig(t, true), "test", &ClusterContext{}, false)
+	assert.NilError(t, err, "partition create failed")
+	defer partition.userGroupCache.Stop()
+	users := partition.GetQueue("root.users")
+	assert.Assert(t, users != nil, "configured queue root.users not found")
+	groups, err := partition.createQueue("root.groups.ns1", security.UserGroup{User: "user3"})
+	assert.NilError(t, err, "dynamic queue create failed")
+
+	tests := []struct {
+		name   string
+		queue  *objects.Queue
+		user   security.UserGroup
+		memory resources.Quantity
+	}{
+		{"named user", users, security.UserGroup{User: "user1"}, 10},
+		{"wildcard user", users, security.UserGroup{User: "user2"}, 20},
+		{"named group", groups, security.UserGroup{User: "user3", Groups: []string{"group1"}}, 30},
+		{"wildcard group", groups, security.UserGroup{User: "user4", Groups: []string{"group2"}}, 40},
+	}
+	// use a new application ID in each step: an application is linked to its group the first time it is checked
+	assertLimits := func(step string, limited bool) {
+		t.Helper()
+		for _, tt := range tests {
+			headroom := ugm.GetUserManager().Headroom(tt.queue.QueuePath, step+"-"+tt.user.User, tt.user)
+			if limited {
+				expected := resources.NewResourceFromMap(map[string]resources.Quantity{"memory": tt.memory})
+				assert.Assert(t, resources.Equals(headroom, expected), "%s limit not applied on %s after %s: %v", tt.name, tt.queue.QueuePath, step, headroom)
+			} else {
+				assert.Assert(t, resources.IsZero(headroom), "%s limit not cleared on %s after %s: %v", tt.name, tt.queue.QueuePath, step, headroom)
+			}
+		}
+	}
+	assertLimits("create", true)
+
+	err = partition.updatePartitionDetails(queueCaseConfig(t, true))
+	assert.NilError(t, err, "partition update with limits failed")
+	assertLimits("reload", true)
+
+	// the wildcard user limit allows one application
+	wildcardUser := tests[1].user
+	ugm.GetUserManager().IncreaseTrackedResource(users.QueuePath, "app-1", resources.NewResourceFromMap(map[string]resources.Quantity{"memory": 1}), wildcardUser)
+	assert.Assert(t, !ugm.GetUserManager().CanRunApp(users.QueuePath, "app-2", wildcardUser), "max applications not applied on %s", users.QueuePath)
+
+	// a reload that drops the limits must clear them
+	err = partition.updatePartitionDetails(queueCaseConfig(t, false))
+	assert.NilError(t, err, "partition update without limits failed")
+	assertLimits("drop", false)
+	assert.Assert(t, ugm.GetUserManager().CanRunApp(users.QueuePath, "app-2", wildcardUser), "max applications not cleared on %s", users.QueuePath)
+}
+
 func TestUpdateQueues(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -1531,6 +1757,110 @@ func TestUpdateQueuesInheritedProperties(t *testing.T) {
 	assert.Assert(t, leaf != nil, "leaf queue should still exist after reload")
 	assert.Equal(t, leaf.GetProperties()[customProp], "value2",
 		"leaf should inherit updated property from parent on config reload")
+}
+
+// TestUpdateQueuesInheritedTemplate verifies that a parent queue without a child template keeps inheriting
+// the child template of its parent on config reload, that a parent queue with its own child template keeps it,
+// and that a dynamic parent queue follows the change.
+func TestUpdateQueuesInheritedTemplate(t *testing.T) {
+	maxTemplate := func(maxVcore string, maxApps uint64) configs.ChildTemplate {
+		return configs.ChildTemplate{
+			MaxApplications: maxApps,
+			Resources:       configs.Resources{Max: map[string]string{"vcore": maxVcore}},
+		}
+	}
+	partitionConf := func(rootTemplate, parentTemplate configs.ChildTemplate) configs.PartitionConfig {
+		return configs.PartitionConfig{
+			Name: "test",
+			Queues: []configs.QueueConfig{
+				{
+					Name:          "root",
+					Parent:        true,
+					SubmitACL:     "*",
+					ChildTemplate: rootTemplate,
+					Queues: []configs.QueueConfig{
+						{
+							Name:          "parent",
+							Parent:        true,
+							ChildTemplate: parentTemplate,
+							Queues: []configs.QueueConfig{
+								{
+									Name:   "nested",
+									Parent: true,
+								},
+								{
+									Name:          "own",
+									Parent:        true,
+									ChildTemplate: maxTemplate("1", 4),
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+	// creates a dynamic leaf queue and checks the limits it got from the template, no max vcore means no template
+	assertLeafLimits := func(t *testing.T, partition *PartitionContext, name string, maxVcore string, maxApps uint64) {
+		t.Helper()
+		leaf, err := partition.createQueue(name, security.UserGroup{})
+		assert.NilError(t, err, "dynamic queue create failed: %s", name)
+		var expected *resources.Resource
+		if maxVcore != "" {
+			expected, err = resources.NewResourceFromConf(map[string]string{"vcore": maxVcore})
+			assert.NilError(t, err, "resource from conf failed")
+		}
+		assert.Assert(t, resources.Equals(leaf.GetMaxResource(), expected), "unexpected max resource on %s: %s", name, leaf.GetMaxResource())
+		assert.Equal(t, leaf.GetMaxApps(), maxApps, "unexpected max applications on %s", name)
+	}
+
+	partition, err := newBasePartition()
+	assert.NilError(t, err, "partition create failed")
+	defer partition.userGroupCache.Stop()
+
+	// root.parent and root.parent.nested are created without a template: they inherit the template from root
+	err = partition.updatePartitionDetails(partitionConf(maxTemplate("10", 2), configs.ChildTemplate{}))
+	assert.NilError(t, err, "initial config update failed")
+	assertLeafLimits(t, partition, "root.parent.a", "10", 2)
+	assertLeafLimits(t, partition, "root.parent.nested.a", "10", 2)
+	assertLeafLimits(t, partition, "root.parent.own.a", "1", 4)
+	assertLeafLimits(t, partition, "root.parent.dynamic.a", "10", 2)
+	assertLeafLimits(t, partition, "root.dynamic.a", "10", 2)
+
+	// reload with a lower max in the root template: all parent queues below root must use it
+	err = partition.updatePartitionDetails(partitionConf(maxTemplate("5", 2), configs.ChildTemplate{}))
+	assert.NilError(t, err, "config reload failed")
+	assertLeafLimits(t, partition, "root.parent.b", "5", 2)
+	assertLeafLimits(t, partition, "root.parent.nested.b", "5", 2)
+	assertLeafLimits(t, partition, "root.parent.own.b", "1", 4)
+	assertLeafLimits(t, partition, "root.parent.dynamic.b", "5", 2)
+	assertLeafLimits(t, partition, "root.dynamic.b", "5", 2)
+
+	// reload with a template on root.parent: the parent queues below it must use that template
+	err = partition.updatePartitionDetails(partitionConf(maxTemplate("5", 2), maxTemplate("3", 1)))
+	assert.NilError(t, err, "config reload with a parent template failed")
+	assertLeafLimits(t, partition, "root.parent.c", "3", 1)
+	assertLeafLimits(t, partition, "root.parent.nested.c", "3", 1)
+	assertLeafLimits(t, partition, "root.parent.own.c", "1", 4)
+	assertLeafLimits(t, partition, "root.parent.dynamic.c", "3", 1)
+	assertLeafLimits(t, partition, "root.dynamic.c", "5", 2)
+
+	// reload without the template on root.parent: it inherits the template from root again
+	err = partition.updatePartitionDetails(partitionConf(maxTemplate("5", 2), configs.ChildTemplate{}))
+	assert.NilError(t, err, "config reload removing the parent template failed")
+	assertLeafLimits(t, partition, "root.parent.d", "5", 2)
+	assertLeafLimits(t, partition, "root.parent.nested.d", "5", 2)
+	assertLeafLimits(t, partition, "root.parent.own.d", "1", 4)
+	assertLeafLimits(t, partition, "root.parent.dynamic.d", "5", 2)
+
+	// reload without the root and parent templates: only the parent queue with its own template has one left
+	err = partition.updatePartitionDetails(partitionConf(configs.ChildTemplate{}, configs.ChildTemplate{}))
+	assert.NilError(t, err, "config reload removing the root and parent templates failed")
+	assertLeafLimits(t, partition, "root.parent.e", "", 0)
+	assertLeafLimits(t, partition, "root.parent.nested.e", "", 0)
+	assertLeafLimits(t, partition, "root.parent.own.e", "1", 4)
+	assertLeafLimits(t, partition, "root.parent.dynamic.e", "", 0)
+	assertLeafLimits(t, partition, "root.dynamic.e", "", 0)
 }
 
 func TestReAddQueues(t *testing.T) {
@@ -3014,6 +3344,36 @@ func TestCompleteApp(t *testing.T) {
 	assert.Equal(t, 1, len(partition.GetCompletedApplications()), "the partition should have 1 completed app")
 }
 
+// The app to queue mapping is only kept for active applications: completing or failing removes it.
+func TestTerminatedAppRemovesQueueMapping(t *testing.T) {
+	partition, err := newBasePartition()
+	assert.NilError(t, err, "partition create failed")
+	defer partition.userGroupCache.Stop()
+	completed := newApplication("completed", "default", defQueue)
+	failed := newApplication("failed", "default", defQueue)
+	for _, app := range []*objects.Application{completed, failed} {
+		err = partition.AddApplication(app)
+		assert.NilError(t, err, "no error expected while adding the application")
+		assert.Equal(t, app.GetQueue(), partition.appQueueMapping.GetQueueByAppId(app.ApplicationID), "mapping not set for %s", app.ApplicationID)
+	}
+
+	completed.SetState(objects.Completing.String())
+	err = completeApplicationAndWait(completed, partition)
+	assert.NilError(t, err, "the completed application should have been processed")
+	currentCount := len(partition.GetCompletedApplications())
+	failed.SetState(objects.Failing.String())
+	err = failed.HandleApplicationEvent(objects.FailApplication)
+	assert.NilError(t, err, "no error expected while failing the application")
+	err = common.WaitForCondition(10*time.Millisecond, time.Second, func() bool {
+		return len(partition.GetCompletedApplications()) == currentCount+1
+	})
+	assert.NilError(t, err, "the failed application should have been processed")
+
+	for _, app := range []*objects.Application{completed, failed} {
+		assert.Assert(t, partition.appQueueMapping.GetQueueByAppId(app.ApplicationID) == nil, "mapping left for %s", app.ApplicationID)
+	}
+}
+
 func TestCleanupFailedApps(t *testing.T) {
 	partition, err := newBasePartition()
 	assert.NilError(t, err, "partition create failed")
@@ -3033,6 +3393,8 @@ func TestCleanupFailedApps(t *testing.T) {
 	partition.cleanupExpiredApps()
 	assert.Equal(t, 1, len(partition.GetApplications()), "the partition should have 1 app")
 	assert.Equal(t, 0, len(partition.getAppsByState(objects.Expired.String())), "the partition should have 0 expired apps")
+	assert.Assert(t, partition.appQueueMapping.GetQueueByAppId("newApp1") == nil, "expired app should have lost its queue mapping")
+	assert.Assert(t, partition.appQueueMapping.GetQueueByAppId("newApp2") != nil, "active app should keep its queue mapping")
 }
 
 func TestCleanupCompletedApps(t *testing.T) {
@@ -4032,9 +4394,7 @@ func TestUpdateAllocation(t *testing.T) {
 	assert.NilError(t, err, "nil alloc should not return an error")
 	assert.Check(t, !allocCreated, "alloc should not have been created")
 	_, allocCreated, err = partition.UpdateAllocation(objects.NewAllocationFromSI(&si.Allocation{}))
-	if err == nil {
-		t.Fatal("empty alloc should have returned application not found error")
-	}
+	assert.Error(t, err, "allocation contains no resources")
 	assert.Check(t, !allocCreated, "alloc should not have been created")
 
 	// add the app to add an ask to
@@ -4229,9 +4589,7 @@ func TestUpdateAllocationWithAsk(t *testing.T) {
 	assert.NilError(t, err, "nil ask should not return an error")
 	assert.Check(t, !askCreated, "ask should not have been created")
 	askCreated, _, err = partition.UpdateAllocation(objects.NewAllocationFromSI(&si.Allocation{}))
-	if err == nil {
-		t.Fatal("empty ask should have returned application not found error")
-	}
+	assert.Error(t, err, "allocation contains no resources")
 	assert.Check(t, !askCreated, "ask should not have been creatd")
 
 	// add the app to add an ask to
@@ -5595,6 +5953,18 @@ func TestForeignAllocation(t *testing.T) {
 	assert.Assert(t, resources.Equals(updatedAllocated, resources.Zero), "allocated resources has changed")
 	expectedAvailable = resources.NewResourceFromMap(map[string]resources.Quantity{"first": 8})
 	assert.Assert(t, resources.Equals(updatedAvailable, expectedAvailable), "available resources has been updated incorrectly")
+	assert.Assert(t, partition.foreignAllocs[foreignAlloc1] == update, "partition foreignAllocs map was not updated")
+
+	// update resources on an already-preempted foreign allocation preserves preempted state
+	assert.NilError(t, update.MarkPreempted())
+	updatePreempted := newForeignAllocation(foreignAlloc1, nodeID1, updatedRes)
+	reqCreated, allocCreated, err = partition.UpdateAllocation(updatePreempted)
+	assert.Assert(t, !reqCreated)
+	assert.Assert(t, !allocCreated)
+	assert.NilError(t, err)
+	assert.Assert(t, node.GetAllocation(foreignAlloc1).IsPreempted(), "node foreign allocation lost preempted state")
+	assert.Assert(t, partition.foreignAllocs[foreignAlloc1].IsPreempted(), "partition foreign allocation lost preempted state")
+	update = updatePreempted
 
 	// simulate update error
 	node.RemoveAllocation(foreignAlloc1)
@@ -5632,6 +6002,88 @@ func TestForeignAllocation(t *testing.T) {
 	assert.Assert(t, confirmed == nil)
 	assert.Equal(t, 0, len(partition.foreignAllocs))
 	assert.Equal(t, 0, len(node.GetYunikornAllocations()))
+}
+
+// partitionLockListener records if the partition lock is held when the node notifies its listeners
+type partitionLockListener struct {
+	pc      *PartitionContext
+	updates int
+	locked  bool
+}
+
+func (l *partitionLockListener) NodeUpdated(_ *objects.Node) {
+	l.updates++
+	if l.pc.TryRLock() {
+		l.pc.RUnlock()
+	} else {
+		l.locked = true
+	}
+}
+
+func TestRemoveForeignAllocationNotifyWithoutLock(t *testing.T) {
+	setupUGM()
+	partition, err := newBasePartition()
+	assert.NilError(t, err, "partition create failed")
+	defer partition.userGroupCache.Stop()
+	node := newNodeMaxResource(nodeID1, resources.NewResourceFromMap(map[string]resources.Quantity{"first": 10}))
+	assert.NilError(t, partition.AddNode(node))
+	_, allocCreated, err := partition.UpdateAllocation(newForeignAllocation(foreignAlloc1, nodeID1, resources.NewResourceFromMap(map[string]resources.Quantity{"first": 1})))
+	assert.NilError(t, err)
+	assert.Assert(t, allocCreated)
+
+	listener := &partitionLockListener{pc: partition}
+	node.AddListener(listener)
+	released, confirmed := partition.removeAllocation(&si.AllocationRelease{
+		AllocationKey: foreignAlloc1,
+	})
+	assert.Assert(t, released == nil)
+	assert.Assert(t, confirmed == nil)
+	assert.Assert(t, node.GetAllocation(foreignAlloc1) == nil, "foreign allocation not removed from the node")
+	assert.Equal(t, 1, listener.updates, "listener update expected")
+	assert.Assert(t, !listener.locked, "partition lock held while notifying the node listeners")
+}
+
+// TestForeignAllocationMarkPreemptedError tests the error handling when marking a released allocation as preempted
+func TestForeignAllocationMarkPreemptedError(t *testing.T) {
+	setupUGM()
+	partition, err := newBasePartition()
+	assert.NilError(t, err, "partition create failed")
+	defer partition.userGroupCache.Stop()
+	nodeRes := resources.NewResourceFromMap(map[string]resources.Quantity{"first": 10})
+	node := newNodeMaxResource(nodeID1, nodeRes)
+	err = partition.AddNode(node)
+	assert.NilError(t, err)
+
+	allocRes := resources.NewResourceFromMap(map[string]resources.Quantity{"first": 1})
+	req := newForeignAllocation(foreignAlloc1, nodeID1, allocRes)
+	reqCreated, allocCreated, err := partition.UpdateAllocation(req)
+	assert.Assert(t, !reqCreated)
+	assert.Assert(t, allocCreated)
+	assert.NilError(t, err)
+	assert.Equal(t, 1, len(partition.foreignAllocs))
+
+	// Mark the first allocation as preempted
+	assert.NilError(t, req.MarkPreempted())
+	assert.Assert(t, req.IsPreempted(), "allocation should be marked as preempted")
+
+	// Create an update allocation that will be marked as released
+	// (simulating an edge case where the new allocation is already released)
+	updateRes := resources.NewResourceFromMap(map[string]resources.Quantity{"first": 2})
+	updateReq := newForeignAllocation(foreignAlloc1, nodeID1, updateRes)
+	// Mark the update allocation as released before updating
+	assert.NilError(t, updateReq.SetReleased(true))
+
+	// When UpdateAllocation is called with the preempted existing allocation and
+	// a released new allocation, getOrStoreForeignAlloc will try to MarkPreempted
+	// on the new allocation, which will fail gracefully with an error
+	reqCreated, allocCreated, err = partition.UpdateAllocation(updateReq)
+	assert.Assert(t, !reqCreated)
+	assert.Assert(t, !allocCreated)
+	assert.NilError(t, err, "UpdateAllocation should not error even if MarkPreempted fails")
+
+	// The foreign allocation in the partition map should still be updated to the new one
+	// even though MarkPreempted failed
+	assert.Assert(t, partition.foreignAllocs[foreignAlloc1] == updateReq, "partition foreignAllocs map should be updated with new allocation")
 }
 
 func TestAppSchedulingOrderFIFO(t *testing.T) {
@@ -5862,6 +6314,7 @@ func TestRemoveAllocationSchedulingFailedOnRM(t *testing.T) {
 	assert.Assert(t, released == nil, "SCHEDULING_FAILED_ON_RM should not echo released allocations to the shim")
 	assert.Assert(t, confirmed == nil, "SCHEDULING_FAILED_ON_RM should not return a confirmed allocation")
 	assert.Equal(t, 0, partition.GetTotalAllocationCount(), "allocation count should be 0 after rollback")
+	assert.Equal(t, 0, partition.getPhAllocationCount(), "rollback of a normal allocation should not change the placeholder count")
 	assert.Assert(t, node.GetAllocation(allocKey) == nil, "node should not have the allocation after rollback")
 	assert.Assert(t, resources.IsZero(partition.GetQueue(defQueue).GetAllocatedResource()), "queue allocated resource should be zero after rollback")
 	assert.Assert(t, resources.StrictlyGreaterThanZero(app.GetPendingResource()), "ask should be pending again after rollback")
@@ -5952,6 +6405,55 @@ func TestRemoveAllocationSchedulingFailedOnRMNodeNotFound(t *testing.T) {
 	assert.Equal(t, 0, partition.GetTotalAllocationCount(), "allocation count should be decremented even when node is missing")
 	assert.Assert(t, resources.IsZero(partition.GetQueue(defQueue).GetAllocatedResource()), "queue resource should be zero after rollback")
 	assert.Assert(t, resources.StrictlyGreaterThanZero(app.GetPendingResource()), "ask should be pending again after rollback")
+}
+
+// TestRemoveAllocationSchedulingFailedOnRMPlaceholder verifies that a placeholder rolled back after a bind
+// failure is no longer tracked as a placeholder by the app and the partition, and is counted once when it is
+// allocated again.
+func TestRemoveAllocationSchedulingFailedOnRMPlaceholder(t *testing.T) {
+	setupUGM()
+	partition, err := newBasePartition()
+	assert.NilError(t, err, "partition create failed")
+	defer partition.userGroupCache.Stop()
+
+	nodeRes := resources.NewResourceFromMap(map[string]resources.Quantity{"vcore": 10})
+	setupNode(t, nodeID1, partition, nodeRes)
+
+	phRes := resources.NewResourceFromMap(map[string]resources.Quantity{"vcore": 1})
+	app := newApplicationTG(appID1, "default", defQueue, resources.Multiply(phRes, 2))
+	err = partition.AddApplication(app)
+	assert.NilError(t, err, "add application failed")
+	err = app.AddAllocationAsk(newAllocationAskTG(phID, appID1, taskGroup, phRes, true))
+	assert.NilError(t, err, "failed to add placeholder ask ph-1 to app")
+	err = app.AddAllocationAsk(newAllocationAskTG(phID2, appID1, taskGroup, phRes, true))
+	assert.NilError(t, err, "failed to add placeholder ask ph-2 to app")
+
+	result := partition.tryAllocate()
+	assert.Assert(t, result != nil && result.Request != nil, "placeholder should have been allocated")
+	assert.Equal(t, 1, partition.getPhAllocationCount(), "placeholder allocation should be registered")
+
+	released, confirmed := partition.removeAllocation(&si.AllocationRelease{
+		PartitionName:   "test",
+		ApplicationID:   appID1,
+		AllocationKey:   result.Request.GetAllocationKey(),
+		TerminationType: si.TerminationType_SCHEDULING_FAILED_ON_RM,
+	})
+	assert.Assert(t, released == nil, "SCHEDULING_FAILED_ON_RM should not echo released allocations to the shim")
+	assert.Assert(t, confirmed == nil, "SCHEDULING_FAILED_ON_RM should not return a confirmed allocation")
+	assert.Equal(t, 0, partition.GetTotalAllocationCount(), "allocation count should be 0 after rollback")
+	assert.Equal(t, 0, partition.getPhAllocationCount(), "placeholder count should be 0 after rollback")
+	assert.Assert(t, resources.IsZero(app.GetPlaceholderResource()), "app placeholder resource should be zero after rollback, got %v", app.GetPlaceholderResource())
+	assert.Assert(t, resources.IsZero(app.GetAllocatedResource()), "app allocated resource should be zero after rollback, got %v", app.GetAllocatedResource())
+
+	result = partition.tryAllocate()
+	assert.Assert(t, result != nil && result.Request != nil, "rolled back placeholder should have been allocated again")
+	assert.Assert(t, app.IsAccepted(), "app should wait for the second placeholder, got state %s", app.CurrentState())
+	result = partition.tryAllocate()
+	assert.Assert(t, result != nil && result.Request != nil, "second placeholder should have been allocated")
+	assert.Assert(t, app.IsRunning(), "app should be running once all placeholders are allocated, got state %s", app.CurrentState())
+	assert.Equal(t, 2, partition.getPhAllocationCount(), "both placeholder allocations should be registered once")
+	assert.Assert(t, resources.Equals(app.GetPlaceholderResource(), resources.Multiply(phRes, 2)), "app placeholder resource should count both placeholders once, got %v", app.GetPlaceholderResource())
+	assert.Assert(t, resources.IsZero(app.GetAllocatedResource()), "app allocated resource should be zero, got %v", app.GetAllocatedResource())
 }
 
 func TestRemoveAppWithReservations(t *testing.T) {

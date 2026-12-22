@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -50,18 +51,24 @@ var (
 )
 
 // Queue structure inside Scheduler
+// +lockclass:Queue
+// +checklocksguardedby:RWMutex
 type Queue struct {
+	// +checklocksunguarded
 	QueuePath string // Fully qualified path for the queue
-	Name      string // Queue name as in the config etc.
+	// +checklocksunguarded
+	Name string // Queue name as in the config etc.
 
-	// Private fields need protection
-	sortType             policies.SortPolicy       // How applications (leaf) or queues (parents) are sorted
-	children             map[string]*Queue         // Only for direct children, parent queue only
-	childPriorities      map[string]int32          // cached priorities for child queues
-	applications         map[string]*Application   // only for leaf queue
-	appPriorities        map[string]int32          // cached priorities for application
-	reservedApps         map[string]int            // applications reserved within this queue, with reservation count
-	parent               *Queue                    // link back to the parent in the scheduler
+	sortType        policies.SortPolicy     // How applications (leaf) or queues (parents) are sorted
+	children        map[string]*Queue       // Only for direct children, parent queue only
+	childPriorities map[string]int32        // cached priorities for child queues
+	applications    map[string]*Application // only for leaf queue
+	appPriorities   map[string]int32        // cached priorities for application
+	reservedApps    map[string]int          // applications reserved within this queue, with reservation count
+	// link back to the parent in the scheduler, set on creation and never changed,
+	// so it is read without the lock
+	// +checklocksunguarded
+	parent               *Queue
 	pending              *resources.Resource       // pending resource for the apps in the queue
 	allocatedResource    *resources.Resource       // allocated resource for the apps in the queue
 	preemptingResource   *resources.Resource       // preempting resource for the apps in the queue
@@ -76,31 +83,43 @@ type Queue struct {
 	// The queue properties should be treated as immutable the value is a merge of the
 	// parent properties with the config for this queue only manipulated during creation
 	// of the queue or via a queue configuration update.
-	properties               map[string]string
-	adminACL                 security.ACL        // admin ACL
-	submitACL                security.ACL        // submit ACL
-	maxResource              *resources.Resource // When not set, max = nil
-	guaranteedResource       *resources.Resource // When not set, Guaranteed == 0
-	isLeaf                   bool                // this is a leaf queue or not (i.e. parent)
-	isManaged                bool                // queue is part of the config, not auto created
-	stateMachine             *fsm.FSM            // the state of the queue for scheduling
-	stateTime                time.Time           // last time the state was updated (needed for cleanup)
-	maxRunningApps           uint64
-	runningApps              uint64
-	allocatingAcceptedApps   map[string]bool
-	template                 *template.Template
-	queueEvents              *schedEvt.QueueEvents
-	appQueueMapping          *AppQueueMapping // appID mapping to queues
+	properties         map[string]string
+	adminACL           security.ACL        // admin ACL
+	submitACL          security.ACL        // submit ACL
+	maxResource        *resources.Resource // When not set, max = nil
+	guaranteedResource *resources.Resource // When not set, Guaranteed == 0
+	isLeaf             bool                // this is a leaf queue or not (i.e. parent)
+	isManaged          bool                // queue is part of the config, not auto created
+	// the state of the queue for scheduling, set on creation and never replaced, the
+	// state machine has its own locking
+	// +checklocksunguarded
+	stateMachine           *fsm.FSM
+	stateTime              time.Time // last time the state was updated (needed for cleanup)
+	maxRunningApps         uint64
+	runningApps            uint64
+	allocatingAcceptedApps map[string]bool
+	template               *template.Template
+	// set before the queue is added to its parent and never changed, no lock needed
+	// +checklocksunguarded
+	queueEvents *schedEvt.QueueEvents
+	// appID mapping to queues, set on creation and never changed, no lock needed
+	// +checklocksunguarded
+	appQueueMapping          *AppQueueMapping
 	quotaPreemptionStartTime time.Time
 	isQuotaPreemptionRunning bool
 	unschedAskBackoff        uint64
 	askBackoffDelay          time.Duration
 	reservationMaxTime       time.Duration // maximum time an ask can keep a node reserved
+	lastAllocationTime       time.Time     // creation or last allocation time, orders tied sibling queues
 
 	locking.RWMutex
 }
 
 // newBlankQueue creates a new empty queue objects with all values initialised.
+// The queue it returns cannot be reached by anything else yet, which is what lets its callers
+// finish building it without the queue lock. The claim is checked here: publishing the queue
+// anywhere on the way to the return is reported.
+// +checklocksreturnsfresh
 func newBlankQueue() *Queue {
 	return &Queue{
 		children:                 make(map[string]*Queue),
@@ -122,6 +141,7 @@ func newBlankQueue() *Queue {
 		quotaPreemptionStartTime: time.Time{},
 		askBackoffDelay:          configs.DefaultAskBackOffDelay,
 		reservationMaxTime:       configs.DefaultReservationMaxTime,
+		lastAllocationTime:       time.Now(),
 	}
 }
 
@@ -137,6 +157,9 @@ func NewConfiguredQueue(conf configs.QueueConfig, parent *Queue, silence bool, a
 		sq.QueuePath = parent.QueuePath + configs.DOT + sq.Name
 	}
 	sq.parent = parent
+	// the queue is still being built and cannot be reached by anything else, so the fields
+	// below are set and the helpers called without holding the queue lock; newBlankQueue
+	// declares that and the analysis checks it holds all the way to addChildQueue
 	sq.isManaged = true
 	sq.maxRunningApps = conf.MaxApplications
 	sq.updateMaxRunningAppsMetrics()
@@ -144,6 +167,11 @@ func NewConfiguredQueue(conf configs.QueueConfig, parent *Queue, silence bool, a
 	// update the properties
 	if _, err := sq.applyConf(conf, silence); err != nil {
 		return nil, errors.Join(errors.New("configured queue creation failed: "), err)
+	}
+
+	// set the events before the queue is added to the parent as that publishes the queue
+	if !silence {
+		sq.queueEvents = schedEvt.NewQueueEvents(events.GetEventSystem())
 	}
 
 	// add to the parent, we might have an overall lock already
@@ -161,10 +189,10 @@ func NewConfiguredQueue(conf configs.QueueConfig, parent *Queue, silence bool, a
 	}
 
 	if !silence {
-		sq.queueEvents = schedEvt.NewQueueEvents(events.GetEventSystem())
 		log.Log(log.SchedQueue).Info("configured queue added to scheduler",
 			zap.String("queueName", sq.QueuePath))
-		sq.queueEvents.SendNewQueueEvent(sq.QueuePath, sq.isManaged)
+		// YUNIKORN-3419: isManaged read after the queue is published to its parent
+		sq.queueEvents.SendNewQueueEvent(sq.QueuePath, sq.isManaged) // +checklocksignore
 	}
 	return sq, nil
 }
@@ -184,6 +212,14 @@ func NewRecoveryQueue(parent *Queue, appQueueMapping *AppQueueMapping) (*Queue, 
 		defer queue.Unlock()
 		queue.submitACL = security.ACL{}
 		queue.sortType = policies.FifoSortPolicy
+		// the recovery queue has no quota: remove what the child template of root set
+		queue.properties = make(map[string]string)
+		queue.maxResource = nil
+		queue.guaranteedResource = nil
+		queue.maxRunningApps = 0
+		queue.updateGuaranteedResourceMetrics()
+		queue.updateMaxResourceMetrics()
+		queue.updateMaxRunningAppsMetrics()
 	}
 	return queue, err
 }
@@ -211,9 +247,12 @@ func newDynamicQueueInternal(name string, leaf bool, parent *Queue, appQueueMapp
 	sq.Name = strings.ToLower(name)
 	sq.QueuePath = parent.QueuePath + configs.DOT + sq.Name
 	sq.parent = parent
+	// as above: the queue is not reachable yet so no lock is taken
 	sq.isManaged = false
 	sq.isLeaf = leaf
 	sq.appQueueMapping = appQueueMapping
+	// set the events before the queue is added to the parent as that publishes the queue
+	sq.queueEvents = schedEvt.NewQueueEvents(events.GetEventSystem())
 
 	// add to the parent, we might have a partition lock already
 	// still need to make sure we lock the parent so we do not interfere with scheduling
@@ -223,15 +262,16 @@ func newDynamicQueueInternal(name string, leaf bool, parent *Queue, appQueueMapp
 	}
 
 	sq.UpdateQueueProperties(nil)
-	sq.queueEvents = schedEvt.NewQueueEvents(events.GetEventSystem())
 	log.Log(log.SchedQueue).Info("dynamic queue added to scheduler",
 		zap.String("queueName", sq.QueuePath))
-	sq.queueEvents.SendNewQueueEvent(sq.QueuePath, sq.isManaged)
+	// YUNIKORN-3419: same as above
+	sq.queueEvents.SendNewQueueEvent(sq.QueuePath, sq.isManaged) // +checklocksignore
 
 	return sq, nil
 }
 
 // applyTemplate uses input template to initialize properties, maxResource, and guaranteedResource
+// +checklocks:sq.RWMutex
 func (sq *Queue) applyTemplate(childTemplate *template.Template) {
 	sq.maxRunningApps = childTemplate.GetMaxApplications()
 	sq.properties = childTemplate.GetProperties()
@@ -278,7 +318,7 @@ func (sq *Queue) MergeParentProperties() {
 // mergeProperties merges filtered parent properties with this queue's config properties.
 // Config properties already set on the queue (from applyConf) override parent properties.
 // The parent map is a clean copy from getProperties() and becomes the resulting map.
-// lock free call
+// +checklocks:sq.RWMutex
 func (sq *Queue) mergeProperties(parent map[string]string) {
 	config := sq.properties
 	for key, value := range parent {
@@ -344,17 +384,28 @@ func unschedulableAskBackoff(value string) (uint64, error) {
 	return intValue, nil
 }
 
-// ApplyConf is the locked version of applyConf
+// ApplyConf is the locked version of applyConf.
+// Mirroring addChildQueue, a parent queue without a child template in its config uses the template of its parent.
 func (sq *Queue) ApplyConf(conf configs.QueueConfig) (*resources.Resource, error) {
+	var parentTemplate *template.Template
+	if sq.parent != nil {
+		// get the parent template outside of the lock to avoid potential deadlocks with parent queue lock
+		parentTemplate = sq.parent.getTemplate()
+	}
 	sq.Lock()
 	defer sq.Unlock()
-	return sq.applyConf(conf, false)
+	oldMax, err := sq.applyConf(conf, false)
+	if err == nil && !sq.isLeaf && sq.template == nil {
+		sq.template = parentTemplate
+	}
+	return oldMax, err
 }
 
 // applyConf applies all the properties to the queue from the config.
 // lock free call, must be called holding the queue lock or during create only.
 // If the silence flag is set to true, the function will not log when setting users and groups.
 // This function MUST be called holding the lock for the queue.
+// +checklocks:sq.RWMutex
 func (sq *Queue) applyConf(conf configs.QueueConfig, silence bool) (*resources.Resource, error) {
 	// Set the ACLs
 	var err error
@@ -386,11 +437,7 @@ func (sq *Queue) applyConf(conf configs.QueueConfig, silence bool) (*resources.R
 		}
 	}
 	prevLeaf := sq.isLeaf
-	sq.isLeaf = !conf.Parent
-	// Make sure the parent flag is set correctly: config might expect auto parent type creation
-	if len(conf.Queues) > 0 {
-		sq.isLeaf = false
-	}
+	sq.isLeaf = !conf.IsParent()
 
 	if prevLeaf != sq.isLeaf && sq.queueEvents != nil {
 		sq.queueEvents.SendTypeChangedEvent(sq.QueuePath, sq.isLeaf)
@@ -418,6 +465,7 @@ func (sq *Queue) applyConf(conf configs.QueueConfig, silence bool) (*resources.R
 // setPreemptionTime set the time the quota preemption should be triggered when a quota is changed.
 // Updates the time if the delay is set / changes and the preemption is not running yet.
 // This function MUST be called holding the lock for the queue.
+// +checklocks:sq.RWMutex
 func (sq *Queue) setPreemptionTime(oldMaxResource *resources.Resource, oldDelay time.Duration) {
 	// if quota preemption is running nothing we do not have an influence
 	if sq.isQuotaPreemptionRunning {
@@ -570,6 +618,7 @@ func (sq *Queue) getQuotaPreemptionRunning() bool {
 }
 
 // setResourcesFromConf sets the maxResource and guaranteedResource of the queue from the config.
+// +checklocks:sq.RWMutex
 func (sq *Queue) setResourcesFromConf(resource configs.Resources) error {
 	maxResource, err := resources.NewResourceFromConf(resource.Max)
 	if err != nil {
@@ -591,6 +640,7 @@ func (sq *Queue) setResourcesFromConf(resource configs.Resources) error {
 	return nil
 }
 
+// +checklocks:sq.RWMutex
 func (sq *Queue) setResources(guaranteedResource, maxResource *resources.Resource) {
 	switch {
 	case resources.StrictlyGreaterThanZero(maxResource):
@@ -664,6 +714,7 @@ func (sq *Queue) SetMaxRunningApps(maxApps uint64) {
 
 // setTemplate sets the template on the queue based on the config.
 // lock free call, must be called holding the queue lock or during create only
+// +checklocks:sq.RWMutex
 func (sq *Queue) setTemplate(conf configs.ChildTemplate) error {
 	t, err := template.FromConf(&conf)
 	if err != nil {
@@ -673,8 +724,39 @@ func (sq *Queue) setTemplate(conf configs.ChildTemplate) error {
 	return nil
 }
 
+// getTemplate returns the child template of the queue. Lock protected.
+func (sq *Queue) getTemplate() *template.Template {
+	sq.RLock()
+	defer sq.RUnlock()
+	return sq.template
+}
+
+// UpdateDynamicChildTemplates sets the child template of this queue on the dynamic parent queues below it.
+// Dynamic parent queues are not updated by a config reload and always use the template of their parent.
+// Existing dynamic leaf queues keep the values the template gave them when they were created. Lock protected.
+func (sq *Queue) UpdateDynamicChildTemplates() {
+	sq.setDynamicChildTemplates(sq.getTemplate())
+}
+
+// setDynamicChildTemplates sets the child template on the dynamic parent queues below this queue.
+// Lock protected, recursive.
+func (sq *Queue) setDynamicChildTemplates(t *template.Template) {
+	for _, child := range sq.GetCopyOfChildren() {
+		child.Lock()
+		dynamicParent := !child.isManaged && !child.isLeaf
+		if dynamicParent {
+			child.template = t
+		}
+		child.Unlock()
+		if dynamicParent {
+			child.setDynamicChildTemplates(t)
+		}
+	}
+}
+
 // resetProperties resets values derived from queue properties to their defaults.
 // This function MUST be called holding the lock for the queue.
+// +checklocks:sq.RWMutex
 func (sq *Queue) resetProperties() {
 	sq.sortType = policies.FifoSortPolicy
 	if !sq.isLeaf {
@@ -816,7 +898,8 @@ func (sq *Queue) CurrentState() string {
 }
 
 // handleQueueEvent processes the state event for the queue.
-// The state machine handles the locking.
+// The state machine has its own locking, the queue lock guards the state time update.
+// +checklocks:sq.RWMutex
 func (sq *Queue) handleQueueEvent(event ObjectEvent) error {
 	err := sq.stateMachine.Event(context.Background(), event.String(), sq.QueuePath)
 	// err is nil the state transition was done
@@ -891,10 +974,11 @@ func (sq *Queue) GetPreemptableResource() *resources.Resource {
 	defer sq.RUnlock()
 
 	var preemptable *resources.Resource
+	used := resources.SubOnlyExisting(sq.allocatedResource, sq.preemptingResource)
 	if sq.guaranteedResource == nil {
-		preemptable = sq.allocatedResource.Clone()
+		preemptable = used
 	} else {
-		preemptable = resources.SubOnlyExisting(sq.guaranteedResource, sq.allocatedResource.Clone())
+		preemptable = resources.SubOnlyExisting(sq.guaranteedResource, used)
 	}
 	return resources.ComponentWiseMin(preemptable, parentPreemptable)
 }
@@ -1001,7 +1085,21 @@ func (sq *Queue) GetPartitionQueueDAOInfo(include bool) dao.PartitionQueueDAOInf
 func (sq *Queue) GetPendingResource() *resources.Resource {
 	sq.RLock()
 	defer sq.RUnlock()
-	return sq.pending
+	return sq.pending.Clone()
+}
+
+// hasPending reports whether this queue has pending resources, without copying them.
+func (sq *Queue) hasPending() bool {
+	sq.RLock()
+	defer sq.RUnlock()
+	return resources.StrictlyGreaterThanZero(sq.pending)
+}
+
+// getLastAllocationTime returns when this queue last got an allocation, or its creation time if never.
+func (sq *Queue) getLastAllocationTime() time.Time {
+	sq.RLock()
+	defer sq.RUnlock()
+	return sq.lastAllocationTime
 }
 
 // incPendingResource increments pending resource of this queue and its parents.
@@ -1171,6 +1269,11 @@ func (sq *Queue) removeChildQueue(name string) {
 
 // addChildQueue add a child queue to this queue.
 // note: both child.isLeaf and child.isManaged must be already configured
+// The child must still be unreachable when it gets here, which is what lets its fields be read
+// and written below without the child lock. That is a contract on the caller now rather than a
+// comment: it is checked at every call site. Inserting the child into this queue's guarded map
+// publishes it as far as the callers are concerned, so nothing here may be repeated by them.
+// +checklocksfresh:child
 func (sq *Queue) addChildQueue(child *Queue) error {
 	sq.Lock()
 	defer sq.Unlock()
@@ -1223,7 +1326,8 @@ func (sq *Queue) MarkQueueForRemoval() {
 	log.Log(log.SchedQueue).Info("marking managed queue for deletion",
 		zap.String("queue", sq.QueuePath))
 	sq.doRemoveQueue()
-	if len(sq.children) > 0 {
+	// YUNIKORN-3419: guarded queue field read without the lock (parent-first path / after release / loop variable)
+	if len(sq.children) > 0 { // +checklocksignore
 		for _, child := range children {
 			child.MarkQueueForRemoval()
 		}
@@ -1265,8 +1369,10 @@ func (sq *Queue) RemoveQueue() bool {
 	}
 	log.Log(log.SchedQueue).Info("removing queue", zap.String("queue", sq.QueuePath))
 	sq.removeMetrics()
-	// root is always managed and is the only queue with a nil parent: no need to guard
-	sq.parent.removeChildQueue(sq.Name)
+	// root has no parent: it is removed when the partition is removed
+	if sq.parent != nil {
+		sq.parent.removeChildQueue(sq.Name)
+	}
 	sq.queueEvents.SendRemoveQueueEvent(sq.QueuePath, sq.isManaged)
 	return true
 }
@@ -1294,21 +1400,22 @@ func (sq *Queue) isRoot() bool {
 // Guard against going over max resources if set
 func (sq *Queue) TryIncAllocatedResource(alloc *resources.Resource) error {
 	// check this queue: failure stops checks if the allocation is not part of a node addition
+	// YUNIKORN-3419: guarded queue field read without the lock (parent-first path / after release / loop variable)
 	if !sq.allocatedResFits(alloc) {
 		return fmt.Errorf("allocation (%v) puts queue '%s' over maximum allocation (%v), current usage (%v)",
-			alloc, sq.QueuePath, sq.maxResource, sq.allocatedResource)
+			alloc, sq.QueuePath, sq.maxResource, sq.allocatedResource) // +checklocksignore
 	}
 	// check the parent: need to pass before updating
 	if sq.parent != nil {
 		if err := sq.parent.TryIncAllocatedResource(alloc); err != nil {
 			// only log the warning if we get to the leaf: otherwise we could spam the log with the same message
 			// each time we return from a recursive call. Worst case (hierarchy depth-1) times.
-			if sq.isLeaf {
+			if sq.isLeaf { // +checklocksignore
 				log.Log(log.SchedQueue).Warn("parent queue exceeds maximum resource",
 					zap.String("leafQueue", sq.QueuePath),
 					zap.Stringer("allocationRequest", alloc),
-					zap.Stringer("queueUsage", sq.allocatedResource),
-					zap.Stringer("maxResource", sq.maxResource),
+					zap.Stringer("queueUsage", sq.allocatedResource), // +checklocksignore
+					zap.Stringer("maxResource", sq.maxResource),      // +checklocksignore
 					zap.Error(err))
 			}
 			return err
@@ -1319,6 +1426,10 @@ func (sq *Queue) TryIncAllocatedResource(alloc *resources.Resource) error {
 	// all OK update this queue
 	sq.allocatedResource = resources.Add(sq.allocatedResource, alloc)
 	sq.updateAllocatedResourceMetrics()
+	// the root is never sorted and a negative delta is a placeholder replacement, not an allocation
+	if sq.parent != nil && !alloc.HasNegativeValue() {
+		sq.lastAllocationTime = time.Now()
+	}
 	return nil
 }
 
@@ -1381,21 +1492,22 @@ func (sq *Queue) DecAllocatedResource(alloc *resources.Resource) error {
 	}
 
 	// check this queue: failure stops checks
+	// YUNIKORN-3419: same as above
 	if alloc != nil && !sq.resourceFitsAllocated(alloc) {
 		return fmt.Errorf("released allocation (%v) is larger than '%s' queue allocation (%v)",
-			alloc, sq.QueuePath, sq.allocatedResource)
+			alloc, sq.QueuePath, sq.allocatedResource) // +checklocksignore
 	}
 	// check the parent: need to pass before updating
 	if sq.parent != nil {
 		if err := sq.parent.DecAllocatedResource(alloc); err != nil {
 			// only log the warning if we get to the leaf: otherwise we spam the log with the same message
 			// each time we return from a recursive call. Worst case (hierarchy depth-1) times.
-			if sq.isLeaf {
+			if sq.isLeaf { // +checklocksignore
 				log.Log(log.SchedQueue).Warn("released allocation is larger than parent queue allocated resource",
 					zap.String("leafQueue", sq.QueuePath),
 					zap.Stringer("allocationRequest", alloc),
-					zap.Stringer("queueUsage", sq.allocatedResource),
-					zap.Stringer("maxResource", sq.maxResource),
+					zap.Stringer("queueUsage", sq.allocatedResource), // +checklocksignore
+					zap.Stringer("maxResource", sq.maxResource),      // +checklocksignore
 					zap.Error(err))
 			}
 			return err
@@ -1496,19 +1608,24 @@ func (sq *Queue) sortQueues() []*Queue {
 	if sq.IsLeafQueue() {
 		return nil
 	}
+	// the fair max of each child builds on the fair max of this queue, read it once so all children are compared
+	// using the same values
+	parentFairMax := sq.getFairMaxResource()
 	// Create a list of the queues with pending resources
 	children := sq.GetCopyOfChildren()
-	sortedQueues := make([]queueFairMax, 0, len(children))
+	sortedQueues := make([]queueSortKey, 0, len(children))
 	for _, child := range children {
 		// a stopped queue cannot be scheduled
 		if child.IsStopped() {
 			continue
 		}
 		// queue must have pending resources to be considered for scheduling
-		if resources.StrictlyGreaterThanZero(child.GetPendingResource()) {
-			sortedQueues = append(sortedQueues, queueFairMax{queue: child, fairMax: child.GetFairMaxResource()})
+		if child.hasPending() {
+			sortedQueues = append(sortedQueues, child.sortKey(parentFairMax))
 		}
 	}
+	// give the stable sort a fixed input, longest waiting first
+	slices.SortFunc(sortedQueues, func(l, r queueSortKey) int { return l.lastAllocation.Compare(r.lastAllocation) })
 	// Sort the queues
 	return sortQueue(sortedQueues, sq.getSortType(), sq.IsPrioritySortEnabled())
 }
@@ -1584,21 +1701,23 @@ func (sq *Queue) cloneMaxResource() *resources.Resource {
 	return sq.maxResource.Clone()
 }
 
-// GetFairMaxResource computes the fair max resources for a given queue.
+// getFairMaxResource computes the fair max resources for a given queue.
 // Starting with the root, descend down to the target queue allowing children to override Resource values .
 // If the root includes an explicit 0 value for a Resource, do not include it in the accumulator and treat it as missing.
 // If no children provide a maximum capacity override, the resulting value will be the value found on the Root.
 // It is useful for fair-scheduling to allow a ratio to be produced representing the rough utilization % of a given queue.
-func (sq *Queue) GetFairMaxResource() *resources.Resource {
+func (sq *Queue) getFairMaxResource() *resources.Resource {
 	var limit *resources.Resource
 	if sq.parent == nil {
 		return sq.GetMaxResource().Clone()
 	}
 
-	limit = sq.parent.GetFairMaxResource()
+	limit = sq.parent.getFairMaxResource()
 	return sq.internalGetFairMaxResource(limit)
 }
 
+// internalGetFairMaxResource does the real fair max calculation. The limit must not be changed, sortQueues passes
+// the same fair max of the parent for all children.
 func (sq *Queue) internalGetFairMaxResource(limit *resources.Resource) *resources.Resource {
 	sq.RLock()
 	defer sq.RUnlock()
@@ -1666,7 +1785,7 @@ func (sq *Queue) SetMaxResource(max *resources.Resource) {
 			zap.Stringer("current", sq.maxResource),
 			zap.Stringer("new", max))
 		if !resources.Equals(sq.maxResource, max) && sq.queueEvents != nil {
-			sq.queueEvents.SendMaxResourceChangedEvent(sq.QueuePath, sq.maxResource)
+			sq.queueEvents.SendMaxResourceChangedEvent(sq.QueuePath, max)
 		}
 		sq.maxResource = max.Clone()
 		sq.updateMaxResourceMetrics()
@@ -1676,7 +1795,7 @@ func (sq *Queue) SetMaxResource(max *resources.Resource) {
 			zap.Stringer("current", sq.maxResource),
 			zap.Stringer("new", max))
 		if sq.queueEvents != nil {
-			sq.queueEvents.SendMaxResourceChangedEvent(sq.QueuePath, sq.maxResource)
+			sq.queueEvents.SendMaxResourceChangedEvent(sq.QueuePath, max)
 		}
 		sq.maxResource = nil
 		sq.updateMaxResourceMetrics()
@@ -1837,7 +1956,8 @@ func (sq *Queue) getOutStandingRequestsInternal(parentHeadroom *resources.Resour
 		// all these requests are qualified to trigger the up scaling.
 		for _, app := range sq.sortApplications(false) {
 			// calculate the users' headroom
-			userHeadroom := ugm.GetUserManager().Headroom(app.queuePath, app.ApplicationID, app.user)
+			// YUNIKORN-3419: application fields read without the application lock while walking the sorted application list
+			userHeadroom := ugm.GetUserManager().Headroom(app.queuePath, app.ApplicationID, app.user) // +checklocksignore
 			appTotal := app.getOutstandingRequests(headRoom, userHeadroom, total)
 			outstandingTotal.AddTo(appTotal)
 			headRoom = resources.SubOnlyExisting(headRoom, appTotal)
@@ -1982,6 +2102,7 @@ func (sq *Queue) SupportTaskGroup() bool {
 }
 
 // updateGuaranteedResourceMetrics updates guaranteed resource metrics.
+// +checklocksread:sq.RWMutex
 func (sq *Queue) updateGuaranteedResourceMetrics() {
 	queueMetrics := metrics.GetQueueMetrics(sq.QueuePath)
 	resourcesToUpdate := map[string]resources.Quantity{}
@@ -1992,6 +2113,7 @@ func (sq *Queue) updateGuaranteedResourceMetrics() {
 }
 
 // updateMaxResourceMetrics updates max resource metrics.
+// +checklocksread:sq.RWMutex
 func (sq *Queue) updateMaxResourceMetrics() {
 	queueMetrics := metrics.GetQueueMetrics(sq.QueuePath)
 	resourcesToUpdate := map[string]resources.Quantity{}
@@ -2002,6 +2124,7 @@ func (sq *Queue) updateMaxResourceMetrics() {
 }
 
 // updateAllocatedResourceMetrics updates allocated resource metrics for all queue types.
+// +checklocksread:sq.RWMutex
 func (sq *Queue) updateAllocatedResourceMetrics() {
 	for k, v := range sq.allocatedResource.Resources {
 		metrics.GetQueueMetrics(sq.QueuePath).SetQueueAllocatedResourceMetrics(k, float64(v))
@@ -2009,6 +2132,7 @@ func (sq *Queue) updateAllocatedResourceMetrics() {
 }
 
 // updatePendingResourceMetrics updates pending resource metrics for all queue types.
+// +checklocksread:sq.RWMutex
 func (sq *Queue) updatePendingResourceMetrics() {
 	for k, v := range sq.pending.Resources {
 		metrics.GetQueueMetrics(sq.QueuePath).SetQueuePendingResourceMetrics(k, float64(v))
@@ -2016,12 +2140,14 @@ func (sq *Queue) updatePendingResourceMetrics() {
 }
 
 // updatePreemptingResourceMetrics updates preempting resource metrics for all queue types.
+// +checklocksread:sq.RWMutex
 func (sq *Queue) updatePreemptingResourceMetrics() {
 	for k, v := range sq.preemptingResource.Resources {
 		metrics.GetQueueMetrics(sq.QueuePath).SetQueuePreemptingResourceMetrics(k, float64(v))
 	}
 }
 
+// +checklocksread:sq.RWMutex
 func (sq *Queue) updateMaxRunningAppsMetrics() {
 	metrics.GetQueueMetrics(sq.QueuePath).SetQueueMaxRunningAppsMetrics(sq.maxRunningApps)
 }
@@ -2030,6 +2156,8 @@ func (sq *Queue) removeMetrics() {
 	metrics.RemoveQueueMetrics(sq.QueuePath)
 }
 
+// String() takes the receiver lock, safe because no caller formats the object while holding it.
+// +lockstringerignore
 func (sq *Queue) String() string {
 	sq.RLock()
 	defer sq.RUnlock()
@@ -2314,7 +2442,8 @@ func (sq *Queue) findPreemptionFenceRoot(priorityMap map[string]int64, currentPr
 	shouldFenceByMax := false
 	maxResource := sq.GetMaxResource()
 	if maxResource != nil && len(maxResource.Resources) > 0 {
-		projected := resources.Add(sq.allocatedResource, askResource)
+		// YUNIKORN-3419: same as above
+		projected := resources.Add(sq.allocatedResource, askResource) // +checklocksignore
 		shouldFenceByMax = !maxResource.StrictlyGreaterThanOrEqualsOnlyExisting(projected)
 	}
 	// Return this queue as fence root if:
@@ -2327,12 +2456,30 @@ func (sq *Queue) findPreemptionFenceRoot(priorityMap map[string]int64, currentPr
 	return sq.parent.findPreemptionFenceRoot(priorityMap, currentPriority, askResource)
 }
 
+// sortKey returns the values the queue sort compares, read under one lock so they do not change between comparisons.
+// The fair max builds on the fair max of the parent and is read first, it locks the queue.
+func (sq *Queue) sortKey(parentFairMax *resources.Resource) queueSortKey {
+	fairMax := sq.internalGetFairMaxResource(parentFairMax)
+	sq.RLock()
+	defer sq.RUnlock()
+	return queueSortKey{
+		queue:          sq,
+		fairMax:        fairMax,
+		priority:       sq.getCurrentPriority(),
+		allocated:      sq.allocatedResource.Clone(),
+		guaranteed:     sq.guaranteedResource.Clone(),
+		pending:        sq.pending.Clone(),
+		lastAllocation: sq.lastAllocationTime,
+	}
+}
+
 func (sq *Queue) GetCurrentPriority() int32 {
 	sq.RLock()
 	defer sq.RUnlock()
 	return sq.getCurrentPriority()
 }
 
+// +checklocksread:sq.RWMutex
 func (sq *Queue) getCurrentPriority() int32 {
 	return priorityValueByPolicy(sq.priorityPolicy, sq.priorityOffset, sq.currentPriority)
 }
@@ -2407,6 +2554,7 @@ func (sq *Queue) updateQueuePriorityInternal(queueName string, priority int32) i
 	return sq.recalculatePriority()
 }
 
+// +checklocks:sq.RWMutex
 func (sq *Queue) recalculatePriority() int32 {
 	var items map[string]int32
 	if sq.isLeaf {
