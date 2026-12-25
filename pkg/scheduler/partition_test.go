@@ -346,6 +346,156 @@ func TestRemoveNodeWithAllocationInProgress(t *testing.T) {
 	assert.Assert(t, resources.Equals(app.GetPendingResource(), appRes), "ask wasn't put back to pending")
 }
 
+// test with an allocation released while the node it runs on is being removed
+func TestRemoveNodeWithAllocationRelease(t *testing.T) {
+	tests := []struct {
+		name      string
+		overlap   bool
+		preempted bool
+	}{
+		{"release before node removal", false, false},
+		{"release during node removal", true, false},
+		{"preempted release before node removal", false, true},
+		{"preempted release during node removal", true, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setupUGM()
+			partition, err := newBasePartition()
+			assert.NilError(t, err, "partition create failed")
+			defer partition.userGroupCache.Stop()
+			defer metrics.GetSchedulerMetrics().Reset()
+			defer metrics.GetQueueMetrics(defQueue).Reset()
+
+			app := newApplication(appID1, "default", defQueue)
+			err = partition.AddApplication(app)
+			assert.NilError(t, err, "add application to partition should not have failed")
+			setupNode(t, nodeID1, partition, resources.NewResourceFromMap(map[string]resources.Quantity{"vcore": 10000}))
+			appRes := resources.NewResourceFromMap(map[string]resources.Quantity{"vcore": 1000})
+			err = app.AddAllocationAsk(newAllocationAsk(allocKey, appID1, appRes))
+			assert.NilError(t, err, "ask should have been added to the app")
+			result := partition.tryAllocate()
+			assert.Assert(t, result != nil && result.Request != nil, "ask should have been allocated")
+			queue := partition.GetQueue(defQueue)
+			assert.Assert(t, resources.Equals(queue.GetAllocatedResource(), appRes), "queue usage not updated by allocation")
+
+			termination := si.TerminationType_STOPPED_BY_RM
+			if tt.preempted {
+				termination = si.TerminationType_PREEMPTED_BY_SCHEDULER
+				assert.NilError(t, result.Request.MarkPreempted(), "allocation should have been marked preempted")
+				queue.IncPreemptingResource(appRes)
+			}
+			release := &si.AllocationRelease{
+				PartitionName:   "test",
+				ApplicationID:   appID1,
+				AllocationKey:   allocKey,
+				TerminationType: termination,
+			}
+			if tt.overlap {
+				// the steps of removeNode() with the release processed in between
+				node := partition.removeNodeFromList(nodeID1)
+				assert.Assert(t, node != nil, "node should have been removed from the list")
+				partition.removeAllocation(release)
+				released, confirmed := partition.removeNodeAllocations(node)
+				assert.Equal(t, 0, len(released), "allocation was already released")
+				assert.Equal(t, 0, len(confirmed), "no replacement to confirm")
+			} else {
+				partition.removeAllocation(release)
+				partition.removeNode(nodeID1)
+			}
+
+			assert.Equal(t, 0, len(app.GetAllAllocations()), "expected no allocations for the app")
+			assert.Equal(t, 0, partition.GetTotalAllocationCount(), "expected no allocations on the partition")
+			root := partition.GetQueue("root")
+			assert.Assert(t, resources.IsZero(queue.GetAllocatedResource()), "queue usage should be zero, got %s", queue.GetAllocatedResource())
+			assert.Assert(t, resources.IsZero(root.GetAllocatedResource()), "root usage should be zero, got %s", root.GetAllocatedResource())
+			assert.Assert(t, resources.IsZero(queue.GetPreemptingResource()), "queue preempting should be zero, got %s", queue.GetPreemptingResource())
+			assert.Assert(t, resources.IsZero(root.GetPreemptingResource()), "root preempting should be zero, got %s", root.GetPreemptingResource())
+			assertLimits(t, getTestUserGroup(), nil)
+		})
+	}
+}
+
+// test with a placeholder released while its node is being removed and a smaller replacement is in flight
+func TestRemoveNodeWithPlaceholderRelease(t *testing.T) {
+	phRes := resources.NewResourceFromMap(map[string]resources.Quantity{"vcore": 1000})
+	realRes := resources.NewResourceFromMap(map[string]resources.Quantity{"vcore": 400})
+	tests := []struct {
+		name        string
+		realNode    string
+		termination si.TerminationType
+	}{
+		{"stopped, real on other node", nodeID2, si.TerminationType_STOPPED_BY_RM},
+		{"stopped, real on same node", nodeID1, si.TerminationType_STOPPED_BY_RM},
+		{"replaced, real on other node", nodeID2, si.TerminationType_PLACEHOLDER_REPLACED},
+		{"replaced, real on same node", nodeID1, si.TerminationType_PLACEHOLDER_REPLACED},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setupUGM()
+			partition, err := newBasePartition()
+			assert.NilError(t, err, "partition create failed")
+			defer partition.userGroupCache.Stop()
+			defer metrics.GetSchedulerMetrics().Reset()
+			defer metrics.GetQueueMetrics(defQueue).Reset()
+
+			app := newApplication(appID1, "default", defQueue)
+			err = partition.AddApplication(app)
+			assert.NilError(t, err, "add application to partition should not have failed")
+			nodeRes := resources.NewResourceFromMap(map[string]resources.Quantity{"vcore": 10000})
+			setupNode(t, nodeID1, partition, nodeRes)
+			node2 := setupNode(t, nodeID2, partition, nodeRes)
+			ph := newAllocationTG("placeholder", appID1, nodeID1, taskGroup, phRes, true)
+			_, allocCreated, err := partition.UpdateAllocation(ph)
+			assert.NilError(t, err, "add placeholder to partition should not have failed")
+			assert.Check(t, allocCreated)
+
+			// fake an ask that is used, and link the real allocation as if the replacement is ongoing
+			err = app.AddAllocationAsk(newAllocationAskAll(allocKey, appID1, taskGroup, realRes, 1, false, nil))
+			assert.NilError(t, err, "ask should be added to app")
+			_, err = app.AllocateAsk(allocKey)
+			assert.NilError(t, err, "ask should have been updated without error")
+			alloc := newAllocationAll(allocKey, appID1, tt.realNode, taskGroup, realRes, 1, false)
+			alloc.SetRelease(ph)
+			ph.SetRelease(alloc)
+			if tt.realNode == nodeID2 {
+				node2.AddAllocation(alloc)
+			}
+
+			// the steps of removeNode() with the release processed in between
+			queue := partition.GetQueue(defQueue)
+			node := partition.removeNodeFromList(nodeID1)
+			assert.Assert(t, node != nil, "node should have been removed from the list")
+			partition.removeAllocation(&si.AllocationRelease{
+				PartitionName:   "test",
+				ApplicationID:   appID1,
+				AllocationKey:   "placeholder",
+				TerminationType: tt.termination,
+			})
+			replaced := tt.termination == si.TerminationType_PLACEHOLDER_REPLACED
+			if replaced {
+				assert.Assert(t, resources.Equals(queue.GetAllocatedResource(), phRes), "confirming the replacement should leave the queue to the node removal, got %s", queue.GetAllocatedResource())
+			} else {
+				assert.Assert(t, resources.IsZero(queue.GetAllocatedResource()), "queue usage should be zero after the release, got %s", queue.GetAllocatedResource())
+			}
+
+			released, confirmed := partition.removeNodeAllocations(node)
+			if !replaced {
+				assert.Equal(t, 0, len(app.GetAllAllocations()), "expected no allocations for the app")
+				assert.Equal(t, 0, len(released), "placeholder was already released")
+				assert.Equal(t, 0, len(confirmed), "no replacement to confirm")
+				assert.Assert(t, resources.IsZero(queue.GetAllocatedResource()), "queue usage should be zero, got %s", queue.GetAllocatedResource())
+				assert.Equal(t, 0, partition.GetTotalAllocationCount(), "expected no allocations on the partition")
+			} else if tt.realNode == nodeID2 {
+				// real on the same node is put back to pending and not confirmed: only the release is checked for that
+				assert.Equal(t, 1, len(confirmed), "replacement should have been confirmed")
+				assert.Equal(t, allocKey, confirmed[0].GetAllocationKey(), "real allocation should have been confirmed")
+				assert.Assert(t, resources.Equals(queue.GetAllocatedResource(), realRes), "queue usage should be the size of the replacement, got %s", queue.GetAllocatedResource())
+			}
+		})
+	}
+}
+
 // test with a replacement of a placeholder: placeholder and real on the same node that gets removed
 func TestRemoveNodeWithPlaceholders(t *testing.T) {
 	setupUGM()

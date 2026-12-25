@@ -866,8 +866,17 @@ func (pc *PartitionContext) removeNodeAllocations(node *objects.Node) ([]*object
 				// If it is on the same node we just keep going as the real allocation will be unlinked as a result of
 				// the removal of this placeholder. The ask update will trigger rescheduling later for the real alloc.
 				if alloc.GetNodeID() != release.GetNodeID() {
-					// ignore the return as that is the same as alloc, the alloc is gone after this call
+					// The alloc is gone after this call, and replacing it unlinks the real allocation. If that is still
+					// linked the alloc was released while processing: the release updates the queue. The replacement is
+					// not confirmed, the same as when the release is processed before the node removal.
 					_ = app.ReplaceAllocation(allocationKey)
+					if release.GetRelease() == alloc {
+						log.Log(log.SchedPartition).Info("placeholder is not found, skipping while removing the node",
+							zap.String("allocationKey", allocationKey),
+							zap.String("appID", app.ApplicationID),
+							zap.String("nodeID", node.NodeID))
+						continue
+					}
 					// we need to check the resources equality
 					delta := resources.Sub(release.GetAllocatedResource(), alloc.GetAllocatedResource())
 					// Any negative value in the delta means that at least one of the requested resource in the
@@ -1706,6 +1715,14 @@ func (pc *PartitionContext) removeAllocation(release *si.AllocationRelease) ([]*
 				zap.String("appID", appID),
 				zap.String("allocationKey", alloc.GetAllocationKey()),
 				zap.String("nodeID", alloc.GetNodeID()))
+			// The allocation is already removed from the app: the node removal skips it, update the queue here.
+			// Not when confirming a replacement: the app normally holds the real allocation now, which still needs the usage.
+			if release.TerminationType != si.TerminationType_PLACEHOLDER_REPLACED {
+				total.AddTo(alloc.GetAllocatedResource())
+				if alloc.IsPreempted() {
+					totalPreempting.AddTo(alloc.GetAllocatedResource())
+				}
+			}
 			continue
 		}
 		if release.TerminationType == si.TerminationType_PLACEHOLDER_REPLACED {
